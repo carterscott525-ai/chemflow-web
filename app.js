@@ -1503,7 +1503,7 @@ function renderDetailDashboard(c){
   if(!usable) return;
   var link = shareUrl(c);
   $('cd-dash-addr').textContent = c.slug
-    ? 'Dashboard: ' + dashboardUrl(c)
+    ? 'Dashboard: ' + link
     : 'The dashboard address is created automatically — it will appear here once this customer has one.';
   showOk('cd-share-ok','');
   var first = (c.name || '').split(' ')[0] || 'there';

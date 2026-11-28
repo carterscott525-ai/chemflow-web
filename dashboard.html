@@ -290,11 +290,11 @@ function render(d) {
   if (!rows.length) tc.appendChild(el('div', 'empty', 'No technician tests in this period yet.'));
   else {
     var tw = el('div', 'tablewrap'); var tb = el('table');
-    var hr = el('tr'); ['Date', 'Free Cl', 'Total Cl', 'pH', 'Alkalinity', 'Hardness', 'Stabilizer', 'Tech'].forEach(function (t) { hr.appendChild(el('th', '', t)); });
+    var hr = el('tr'); ['Date', 'Free Cl', 'Total Cl', 'pH', 'ORP', 'Alkalinity', 'Hardness', 'Stabilizer', 'Tech'].forEach(function (t) { hr.appendChild(el('th', '', t)); });
     tb.appendChild(hr);
     rows.forEach(function (r) {
       var tr = el('tr');
-      [when(r.time), fmt(r.freeChlorine, 1), fmt(r.totalChlorine, 1), fmt(r.ph, 1), fmt(r.alkalinity, 0), fmt(r.hardness, 0), fmt(r.stabilizer, 0), r.servicedBy || ''].forEach(function (v) { tr.appendChild(el('td', '', v)); });
+      [when(r.time), fmt(r.freeChlorine, 1), fmt(r.totalChlorine, 1), fmt(r.ph, 1), fmt(r.orp, 0), fmt(r.alkalinity, 0), fmt(r.hardness, 0), fmt(r.stabilizer, 0), r.servicedBy || ''].forEach(function (v) { tr.appendChild(el('td', '', v)); });
       tb.appendChild(tr);
     });
     tw.appendChild(tb); tc.appendChild(tw);
