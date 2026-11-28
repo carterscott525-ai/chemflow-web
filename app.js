@@ -117,6 +117,55 @@ function clearLocalOpen(customerId, visitId){
   try { localStorage.setItem('cf_open_' + dateKey(), JSON.stringify(m)); } catch(e){}
 }
 
+/* ------- Phase 3: customer dashboard addresses ------- */
+// Slug rule matches the existing auto-website flow: the customer's name
+// lowercased with non-alphanumerics removed, then 2, 3, ... appended while
+// the slug is taken. Slugs are unique across the whole platform (enforced
+// by a unique index in phase3.sql); the read below only sees this
+// business's customers (RLS), so a cross-business collision surfaces as an
+// insert error and the save handler retries with the next suffix.
+function slugifyName(name){ return String(name || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+function slugCandidate(base, k){ return k === 0 ? base : base + (k + 1); }
+function uniqueSlug(name, startK){
+  var base = slugifyName(name) || 'pool';
+  return sb.from('customers').select('slug').not('slug', 'is', null).then(function(r){
+    var taken = {};
+    (r.data || []).forEach(function(row){ taken[row.slug] = true; });
+    var k = startK || 0;
+    while(taken[slugCandidate(base, k)]) k++;
+    return slugCandidate(base, k);
+  });
+}
+function newDashboardToken(){
+  // 40 hex chars, like the existing system's dashboard tokens.
+  var out = '';
+  if(window.crypto && crypto.getRandomValues){
+    var bytes = new Uint8Array(20);
+    crypto.getRandomValues(bytes);
+    Array.prototype.forEach.call(bytes, function(b){ out += ('0' + b.toString(16)).slice(-2); });
+  } else {
+    for(var i = 0; i < 40; i++) out += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+  }
+  return out;
+}
+function dashboardUrl(c){ return c && c.slug ? 'https://' + c.slug + '.genesischemflow.com/' : ''; }
+function shareUrl(c){
+  var u = dashboardUrl(c);
+  if(!u) return '';
+  return c.dashboard_token ? u + '?pool=' + c.dashboard_token : u;
+}
+function tryInsertCustomer(row, k){
+  return uniqueSlug(row.name, k).then(function(slug){
+    var attempt = Object.assign({}, row, { slug: slug, dashboard_token: newDashboardToken() });
+    return sb.from('customers').insert(attempt).select().single().then(function(r){
+      // Slug already taken by another business (invisible under RLS):
+      // retry with the next suffix instead of failing the save.
+      if(r.error && /slug/.test(r.error.message || '') && k < 8) return tryInsertCustomer(row, k + 1);
+      return r;
+    });
+  });
+}
+
 /* ---------------- auth & bootstrap ---------------- */
 var signupMode = false;
 function setAuthMode(signup){
@@ -149,7 +198,45 @@ $('btn-auth-main').addEventListener('click', function(){
 });
 $('btn-signout').addEventListener('click', function(){ sb.auth.signOut().then(function(){ location.reload(); }); });
 
+/* ---------------- password reset (Phase 3 pre-launch polish) ---------------- */
+function isRecoveryLink(){ return /type=recovery/.test(location.hash || ''); }
+function showResetCard(){
+  $('view-auth').classList.remove('hidden');
+  $('view-app').classList.add('hidden');
+  $('tabbar').classList.add('hidden');
+  $('auth-card').classList.add('hidden');
+  $('reset-card').classList.remove('hidden');
+  window.scrollTo(0, 0);
+}
+sb.auth.onAuthStateChange(function(event){
+  if(event === 'PASSWORD_RECOVERY') showResetCard();
+});
+$('btn-forgot').addEventListener('click', function(){
+  showErr('auth-err',''); showOk('auth-ok','');
+  var email = $('auth-email').value.trim();
+  if(!email){ showErr('auth-err','Enter your email above first, then tap Forgot password.'); return; }
+  sb.auth.resetPasswordForEmail(email, { redirectTo: location.origin + location.pathname }).then(function(r){
+    if(r.error){ showErr('auth-err', r.error.message); return; }
+    showOk('auth-ok','Password reset email sent to ' + email + '. Open the link in it to set a new password.');
+  });
+});
+$('btn-reset-save').addEventListener('click', function(){
+  showErr('reset-err',''); showOk('reset-ok','');
+  var pw = $('reset-password').value;
+  if(!pw || pw.length < 6){ showErr('reset-err','Enter a new password (at least 6 characters).'); return; }
+  sb.auth.updateUser({ password: pw }).then(function(r){
+    if(r.error){ showErr('reset-err', r.error.message); return; }
+    showOk('reset-ok','Password updated. Taking you into the app…');
+    $('reset-card').classList.add('hidden');
+    $('auth-card').classList.remove('hidden');
+    // Clear the recovery marker so a later reload boots normally.
+    if(location.hash) history.replaceState(null, '', location.pathname + location.search);
+    boot();
+  });
+});
+
 function boot(){
+  if(isRecoveryLink()){ showResetCard(); return; }
   sb.auth.getUser().then(function(r){
     if(r.error || !r.data.user){ return; }
     var user = r.data.user;
@@ -223,6 +310,10 @@ function enterApp(){
   $('view-app').classList.remove('hidden');
   $('tabbar').classList.remove('hidden');
   $('btn-signout').classList.remove('hidden');
+  // Settings are owner-only (Carter, 2026-11-28): techs don't see the tab
+  // at all. RLS enforces the same rule on the data (phase3.sql).
+  var settingsBtn = document.querySelector('nav.tabs button[data-tab="settings"]');
+  if(settingsBtn) settingsBtn.classList.toggle('hidden', me.role !== 'owner');
   sb.from('businesses').select('*').eq('id', me.business_id).single().then(function(b){
     business = b.data || { name: 'ChemFlow' };
     $('hdr-sub').textContent = business.name + ' · ' + (me.name || me.email) + (me.role === 'owner' ? ' (owner)' : ' (tech)');
@@ -253,6 +344,8 @@ function loadTemplate(){
 
 /* ---------------- tabs ---------------- */
 function showTab(name){
+  // Settings are owner-only (Carter, 2026-11-28) — a tech never lands here.
+  if(name === 'settings' && me && me.role !== 'owner') name = 'route';
   ['route','customers','office','team','settings'].forEach(function(t){
     $('tab-' + t).classList.toggle('hidden', t !== name);
   });
@@ -265,7 +358,7 @@ function showTab(name){
   if(name === 'customers') renderCustomers();
   if(name === 'office') renderOffice();
   if(name === 'team') renderTeam();
-  if(name === 'settings'){ renderSteps(); renderDefaults(); renderTypes(); }
+  if(name === 'settings'){ renderSteps(); renderDefaults(); renderTypes(); renderDevices(); }
 }
 document.querySelectorAll('nav.tabs button').forEach(function(b){
   b.addEventListener('click', function(){ showTab(b.getAttribute('data-tab')); });
@@ -799,16 +892,32 @@ $('btn-cust-save').addEventListener('click', function(){
     orp_max: num('cf-orpmax') != null ? num('cf-orpmax') : 850
   };
   if(!row.name){ showErr('cust-err','Name is required.'); return; }
-  var op = editingCustomerId
-    ? sb.from('customers').update(row).eq('id', editingCustomerId)
-    : sb.from('customers').insert(row).select().single();
-  op.then(function(r){
+  var finishSave = function(r){
     if(r.error){ showErr('cust-err', r.error.message); return; }
     var done = function(){ resetCustomerForm(); renderCustomers(); renderRoute(); };
     if(!editingCustomerId && r.data){
       sb.from('bodies_of_water').insert({ business_id: me.business_id, customer_id: r.data.id, name: 'Main Pool' }).then(done);
     } else done();
-  });
+  };
+  if(editingCustomerId){
+    // Phase 3: customers created before dashboards existed get their slug +
+    // token on this save. An existing slug never changes — links already
+    // shared with the customer keep working.
+    var existing = customersCache.filter(function(x){ return x.id === editingCustomerId; })[0];
+    if(existing && (!existing.slug || !existing.dashboard_token)){
+      uniqueSlug(row.name, 0).then(function(slug){
+        if(!existing.slug) row.slug = slug;
+        if(!existing.dashboard_token) row.dashboard_token = newDashboardToken();
+        sb.from('customers').update(row).eq('id', editingCustomerId).then(finishSave);
+      });
+    } else {
+      sb.from('customers').update(row).eq('id', editingCustomerId).then(finishSave);
+    }
+  } else {
+    // New customer: the dashboard address + private token are created with
+    // the customer — nothing else for the employer to set up.
+    tryInsertCustomer(row, 0).then(finishSave);
+  }
 });
 
 /* ---------------- team ---------------- */
@@ -1314,6 +1423,8 @@ function openCustomerDetail(c){
   renderDetailBodies();
   renderDetailEquipment();
   renderDetailHistory();
+  renderDetailDashboard(c);
+  renderDetailDevices(c);
   window.scrollTo(0, 0);
 }
 $('btn-back-customers').addEventListener('click', function(){ detailCustomer = null; showTab('customers'); });
@@ -1380,6 +1491,153 @@ function renderDetailHistory(){
   });
 }
 
+/* ---------------- Phase 3: dashboard sharing, live data, pairing ---------------- */
+var detailDevices = { probe: null, dispenser: null };
+function canUseDashboard(c){
+  // Owner: every customer. Tech: only customers assigned to them.
+  return me.role === 'owner' || !!(c && c.technician_id === me.id);
+}
+function renderDetailDashboard(c){
+  var usable = canUseDashboard(c);
+  $('cd-dash-card').classList.toggle('hidden', !usable);
+  if(!usable) return;
+  var link = shareUrl(c);
+  $('cd-dash-addr').textContent = c.slug
+    ? 'Dashboard: ' + dashboardUrl(c)
+    : 'The dashboard address is created automatically — it will appear here once this customer has one.';
+  showOk('cd-share-ok','');
+  var first = (c.name || '').split(' ')[0] || 'there';
+  var msg = 'Hi ' + first + ', here is your pool dashboard from ' + (business ? business.name : 'ChemFlow') + ': ' + link + ' — live readings and visit updates, no login needed.';
+  $('cd-share-sms').href = 'sms:?&body=' + encodeURIComponent(msg);
+  $('cd-share-mail').href = 'mailto:' + encodeURIComponent(c.email || '') +
+    '?subject=' + encodeURIComponent('Your pool dashboard') + '&body=' + encodeURIComponent(msg);
+  $('btn-cd-live').onclick = function(){ if(link) window.open(link, '_blank'); };
+  $('btn-cd-copy').onclick = function(){
+    if(!link) return;
+    var doneIt = function(){ showOk('cd-share-ok','Link copied — send it to ' + c.name + '.'); };
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(link).then(doneIt, function(){ window.prompt('Copy the dashboard link:', link); });
+    } else window.prompt('Copy the dashboard link:', link);
+  };
+}
+function renderDetailDevices(c){
+  var isOwner = me.role === 'owner';
+  $('cd-devices-card').classList.toggle('hidden', !isOwner);
+  if(!isOwner || !c) return;
+  showErr('cd-pair-err',''); showOk('cd-pair-ok','');
+  sb.from('devices').select('*').eq('customer_id', c.id).then(function(r){
+    detailDevices = { probe: null, dispenser: null };
+    (r.data || []).forEach(function(d){ detailDevices[d.device_type] = d; });
+    drawPairState();
+  });
+}
+function drawPairState(){
+  var p = detailDevices.probe, d = detailDevices.dispenser;
+  $('cd-probe-state').textContent = p ? 'Paired: ' + p.device_id : 'No probe paired.';
+  $('cd-disp-state').textContent = d ? 'Paired: ' + d.device_id : 'No dispenser paired.';
+  $('cd-probe-id').value = p ? p.device_id : '';
+  $('cd-disp-id').value = d ? d.device_id : '';
+  $('btn-unpair-probe').classList.toggle('hidden', !p);
+  $('btn-unpair-disp').classList.toggle('hidden', !d);
+}
+function pairDevice(type){
+  if(!detailCustomer) return;
+  showErr('cd-pair-err',''); showOk('cd-pair-ok','');
+  var deviceId = ($(type === 'probe' ? 'cd-probe-id' : 'cd-disp-id').value || '').trim();
+  if(!deviceId){ showErr('cd-pair-err','Enter the device ID printed on the ' + type + '.'); return; }
+  sb.from('devices').select('*').eq('business_id', me.business_id).eq('device_id', deviceId).maybeSingle().then(function(r){
+    if(r.error){ showErr('cd-pair-err', r.error.message); return; }
+    var dev = r.data;
+    if(!dev){ showErr('cd-pair-err','That device isn\u2019t registered to your business. Register it in Settings \u2192 My devices first.'); return; }
+    if(dev.device_type !== type){ showErr('cd-pair-err','That ID belongs to a ' + dev.device_type + ', not a ' + type + '.'); return; }
+    if(dev.customer_id && dev.customer_id !== detailCustomer.id){ showErr('cd-pair-err','That device is already paired to another customer. Unpair it there first.'); return; }
+    // One device of each type per customer: free the current one first.
+    var clearOld = (detailDevices[type] && detailDevices[type].id !== dev.id)
+      ? sb.from('devices').update({ customer_id: null }).eq('id', detailDevices[type].id)
+      : Promise.resolve();
+    Promise.resolve(clearOld).then(function(){
+      sb.from('devices').update({ customer_id: detailCustomer.id }).eq('id', dev.id).then(function(u){
+        if(u.error){ showErr('cd-pair-err', u.error.message); return; }
+        showOk('cd-pair-ok','Paired. Live readings will appear on ' + detailCustomer.name + '\u2019s dashboard.');
+        renderDetailDevices(detailCustomer);
+        notifyPairing(detailCustomer);
+      });
+    });
+  });
+}
+function unpairDevice(type){
+  if(!detailCustomer) return;
+  var dev = detailDevices[type];
+  if(!dev) return;
+  showErr('cd-pair-err',''); showOk('cd-pair-ok','');
+  sb.from('devices').update({ customer_id: null }).eq('id', dev.id).then(function(r){
+    if(r.error){ showErr('cd-pair-err', r.error.message); return; }
+    showOk('cd-pair-ok','Unpaired.');
+    renderDetailDevices(detailCustomer);
+    notifyPairing(detailCustomer);
+  });
+}
+$('btn-pair-probe').addEventListener('click', function(){ pairDevice('probe'); });
+$('btn-pair-disp').addEventListener('click', function(){ pairDevice('dispenser'); });
+$('btn-unpair-probe').addEventListener('click', function(){ unpairDevice('probe'); });
+$('btn-unpair-disp').addEventListener('click', function(){ unpairDevice('dispenser'); });
+function notifyPairing(c){
+  // Write-through to the business's device backend so its sync, dosing
+  // guards and alerts pick the pool up (Phase 3 Apps Script addition:
+  // action=pairingSync — see phase3-apps-script.gs). Best effort by design:
+  // until that addition is deployed on a business's endpoint this quietly
+  // does nothing, and pairing still works inside ChemFlow.
+  if(!business || !business.device_endpoint || !c || !c.slug) return;
+  sb.from('devices').select('device_id, device_type').eq('customer_id', c.id).then(function(r){
+    var probe = '', disp = '';
+    (r.data || []).forEach(function(d){ if(d.device_type === 'probe') probe = d.device_id; else disp = d.device_id; });
+    var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
+      'action=pairingSync&slug=' + encodeURIComponent(c.slug) +
+      '&token=' + encodeURIComponent(c.dashboard_token || '') +
+      '&probe=' + encodeURIComponent(probe) + '&dispenser=' + encodeURIComponent(disp);
+    fetch(url, { credentials: 'omit', redirect: 'follow' }).catch(function(){});
+  });
+}
+
+/* ---------------- Phase 3: my devices (Settings, owner-only) ---------------- */
+function renderDevices(){
+  var isOwner = me.role === 'owner';
+  $('devices-card').classList.toggle('hidden', !isOwner);
+  if(!isOwner) return;
+  loadCustomersCache().then(function(){
+    sb.from('devices').select('*').eq('business_id', me.business_id).order('created_at').then(function(r){
+      var list = r.data || [];
+      if(r.error){ $('dev-list').innerHTML = '<p class="muted">Could not load devices (offline?).</p>'; return; }
+      if(!list.length){ $('dev-list').innerHTML = '<p class="muted">No devices registered yet.</p>'; return; }
+      $('dev-list').innerHTML = list.map(function(d){
+        var pairedName = d.customer_id ? custName(d.customer_id) : null;
+        return '<div class="stepitem"><span style="flex:1">' + esc(d.device_type === 'probe' ? 'Probe' : 'Dispenser') + ' · ' + esc(d.device_id) + '</span>' +
+          '<span class="chip' + (pairedName ? ' done' : '') + '">' + esc(pairedName ? 'Paired: ' + pairedName : 'Unpaired') + '</span>' +
+          (pairedName ? '<button class="ghost small" data-devunpair="' + d.id + '">Unpair</button>' : '') + '</div>';
+      }).join('');
+      Array.prototype.forEach.call(document.querySelectorAll('[data-devunpair]'), function(btn){
+        btn.addEventListener('click', function(){
+          sb.from('devices').update({ customer_id: null }).eq('id', btn.getAttribute('data-devunpair')).then(function(){ renderDevices(); });
+        });
+      });
+    });
+  });
+}
+$('btn-dev-add').addEventListener('click', function(){
+  showErr('dev-err',''); showOk('dev-ok','');
+  var deviceId = $('dev-id').value.trim();
+  if(!deviceId){ showErr('dev-err','Enter the device ID printed on the device.'); return; }
+  sb.from('devices').insert({ business_id: me.business_id, device_id: deviceId, device_type: $('dev-type').value }).then(function(r){
+    if(r.error){
+      showErr('dev-err', /duplicate|unique/.test(r.error.message || '') ? 'That device is already registered to your business.' : r.error.message);
+      return;
+    }
+    $('dev-id').value = '';
+    showOk('dev-ok','Device registered. Pair it from the customer\u2019s page.');
+    renderDevices();
+  });
+});
+
 /* ---------------- settings: defaults + service types ---------------- */
 function renderDefaults(){
   var d = (business && business.settings && business.settings.defaults) || {};
@@ -1388,6 +1646,9 @@ function renderDefaults(){
   $('sd-orpmin').value = d.orp_min != null ? d.orp_min : 800;
   $('sd-orpmax').value = d.orp_max != null ? d.orp_max : 850;
   $('btn-defaults-save').classList.toggle('hidden', me.role !== 'owner');
+  // Defense in depth (the Settings tab is already owner-only): the fields
+  // themselves are disabled for anyone who is not the owner.
+  ['sd-phmin','sd-phmax','sd-orpmin','sd-orpmax'].forEach(function(id){ $(id).disabled = me.role !== 'owner'; });
 }
 function saveSettings(patch, okId){
   var settings = Object.assign({}, (business && business.settings) || {}, patch);

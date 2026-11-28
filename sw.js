@@ -2,7 +2,7 @@
 // immediately when online; the cache is the offline fallback (the app queues
 // offline data work itself in IndexedDB). Bump CACHE on every shell change
 // so old caches are dropped on activate.
-var CACHE = 'chemflow-v5';
+var CACHE = 'chemflow-v6';
 var SHELL = ['.', 'index.html', 'app.js', 'config.js', 'manifest.json'];
 
 self.addEventListener('install', function(e){
@@ -16,6 +16,9 @@ self.addEventListener('activate', function(e){
 self.addEventListener('fetch', function(e){
   var url = new URL(e.request.url);
   if(e.request.method !== 'GET') return;
+  // The public customer dashboard (Phase 3) is a standalone page, not part
+  // of the app shell: never cache it here, always go to the network.
+  if(url.pathname.split('/').pop() === 'dashboard.html') return;
   if(url.origin === location.origin){
     e.respondWith(
       fetch(e.request).then(function(resp){
