@@ -6,6 +6,7 @@
 <meta name="theme-color" content="#0b6e7d">
 <title>ChemFlow</title>
 <link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
 <style>
   :root{ --teal:#0b6e7d; --teal-d:#084f5b; --ink:#12303a; --mut:#5b7480; --bg:#eef5f6; --card:#fff; --line:#d7e4e7; --red:#c0392b; --amber:#b7791f; --green:#1e7d46; }
   *{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -57,6 +58,15 @@
   h2.viewtitle{ font-size:20px; margin:6px 0 12px; }
   .photoprev{ display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
   .photoprev img{ width:72px; height:72px; object-fit:cover; border-radius:8px; border:1px solid var(--line); }
+  /* Map view (Leaflet). z-index:0 keeps Leaflet's panes/controls inside
+     the map's own stacking context so they never paint over the sticky
+     header or the fixed tab bar. */
+  #map-el{ height:52vh; min-height:300px; border-radius:14px; border:1px solid var(--line); position:relative; z-index:0; background:#dfe9ec; }
+  .cf-pin{ background:none; border:none; }
+  .cf-pin-dot{ width:22px; height:22px; border-radius:50%; border:3px solid #fff; box-shadow:0 1px 5px rgba(0,0,0,.45); }
+  .maplegend{ display:flex; gap:12px; flex-wrap:wrap; margin:10px 2px 0; }
+  .maplegend span{ display:flex; align-items:center; gap:5px; font-size:13px; color:var(--mut); }
+  .maplegend i{ width:12px; height:12px; border-radius:50%; display:inline-block; border:2px solid #fff; box-shadow:0 0 3px rgba(0,0,0,.4); }
 </style>
 </head>
 <body>
@@ -193,6 +203,22 @@
         <button class="primary" id="btn-cust-save">Save customer</button>
         <div class="rowbtns"><button class="ghost hidden" id="btn-cust-cancel">Cancel edit</button></div>
       </div>
+    </div>
+
+    <!-- MAP -->
+    <div id="tab-map" class="hidden">
+      <h2 class="viewtitle">Map</h2>
+      <div id="map-el"></div>
+      <div class="maplegend">
+        <span><i style="background:#c0392b"></i>Needs attention</span>
+        <span><i style="background:#b7791f"></i>Due a look</span>
+        <span><i style="background:#1e7d46"></i>Good</span>
+        <span><i style="background:#7a8a91"></i>No data yet</span>
+      </div>
+      <div class="rowbtns"><button class="ghost" id="btn-map-loc">My location</button></div>
+      <p class="muted" id="map-locmsg"></p>
+      <p class="muted" id="map-status"></p>
+      <div id="map-unplaced"></div>
     </div>
 
     <!-- OFFICE (Phase 2) -->
@@ -412,12 +438,14 @@
 <nav class="tabs hidden" id="tabbar">
   <button data-tab="route" class="active">Today's Stops</button>
   <button data-tab="customers">Customers</button>
+  <button data-tab="map">Map</button>
   <button data-tab="office">Office</button>
   <button data-tab="team">Team</button>
   <button data-tab="settings">Settings</button>
 </nav>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
 <script src="config.js"></script>
 <script src="app.js"></script>
 </body>

@@ -346,7 +346,9 @@ function loadTemplate(){
 function showTab(name){
   // Settings are owner-only (Carter, 2026-11-28) — a tech never lands here.
   if(name === 'settings' && me && me.role !== 'owner') name = 'route';
-  ['route','customers','office','team','settings'].forEach(function(t){
+  // The live location watch runs only while the Map view is open.
+  if(name !== 'map') stopMapWatch();
+  ['route','customers','map','office','team','settings'].forEach(function(t){
     $('tab-' + t).classList.toggle('hidden', t !== name);
   });
   $('tab-checkin').classList.add('hidden');
@@ -356,6 +358,7 @@ function showTab(name){
   });
   if(name === 'route') renderRoute();
   if(name === 'customers') renderCustomers();
+  if(name === 'map') renderMap();
   if(name === 'office') renderOffice();
   if(name === 'team') renderTeam();
   if(name === 'settings'){ renderSteps(); renderDefaults(); renderTypes(); renderDevices(); }
@@ -566,7 +569,8 @@ function openCheckin(customer, routePayload){
     ? { visitId: serverOpen.id, startedAt: serverOpen.started_at }
     : (localRec ? { visitId: localRec.visitId, startedAt: localRec.startedAt } : null);
   ci = { customer: customer, visitId: openInfo ? openInfo.visitId : null, startedAt: openInfo ? new Date(openInfo.startedAt) : null, photos: [], steps: steps };
-  ['route','customers','office','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  stopMapWatch();
+  ['route','customers','map','office','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-customer').classList.add('hidden');
   $('tab-checkin').classList.remove('hidden');
   $('ci-name').textContent = customer.name;
@@ -1409,7 +1413,8 @@ function renderReports(){
 /* ---------------- customer detail ---------------- */
 function openCustomerDetail(c){
   detailCustomer = c;
-  ['route','customers','office','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  stopMapWatch();
+  ['route','customers','map','office','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-checkin').classList.add('hidden');
   $('tab-customer').classList.remove('hidden');
   document.querySelectorAll('nav.tabs button').forEach(function(b){ b.classList.remove('active'); });
@@ -1694,6 +1699,255 @@ $('btn-type-add').addEventListener('click', function(){
 });
 $('btn-types-save').addEventListener('click', function(){
   saveSettings({ service_types: editTypes || [] }, 'types-ok');
+});
+
+/* ---------------- map (priority pins + live location dot) ---------------- */
+// Pin priority is computed from each customer's MOST RECENT VISIT — the
+// only chemistry the app itself holds. Live probe readings live in the
+// device backend (Sheets/Apps Script) and reach only the public customer
+// dashboard, so a paired probe's stale/offline state is not visible here
+// and is NOT a pin signal. Rules, evaluated in order (deterministic):
+//   RED    the latest visit's pH or ORP is outside the customer's range
+//   YELLOW no visit in the last 7 days, or the latest pH is within 0.2 of
+//          a range limit / the latest ORP within 50 of a limit
+//   GREEN  visited within the last 7 days and latest chemistry in range
+//          (a recent visit with no chemistry logged counts as green)
+//   GREY   no visits at all
+// Owners see every customer; techs see only customers assigned to them
+// (same filter as the route view). Location from "My location" / the
+// live dot is used on this device only — never sent to the server,
+// never stored.
+var MAP_PIN_COLORS = { red: '#c0392b', yellow: '#b7791f', green: '#1e7d46', grey: '#7a8a91' };
+var mapState = { map: null, layer: null, myDot: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0 };
+
+function mapPriority(c, last){
+  if(!last) return { color: 'grey', reason: 'No visits yet' };
+  var phMin = c.ph_min != null ? parseFloat(c.ph_min) : 7.2;
+  var phMax = c.ph_max != null ? parseFloat(c.ph_max) : 7.8;
+  var orpMin = c.orp_min != null ? parseFloat(c.orp_min) : 800;
+  var orpMax = c.orp_max != null ? parseFloat(c.orp_max) : 850;
+  var ph = last.ph != null ? parseFloat(last.ph) : null;
+  var orp = last.orp != null ? parseFloat(last.orp) : null;
+  var out = null, near = null;
+  if(ph != null && !isNaN(ph)){
+    if(ph < phMin) out = out || 'pH below range at last test';
+    else if(ph > phMax) out = out || 'pH above range at last test';
+    else if(ph - phMin <= 0.2) near = near || 'pH near the bottom of its range at last test';
+    else if(phMax - ph <= 0.2) near = near || 'pH near the top of its range at last test';
+  }
+  if(orp != null && !isNaN(orp)){
+    if(orp < orpMin) out = out || 'ORP below range at last test';
+    else if(orp > orpMax) out = out || 'ORP above range at last test';
+    else if(orp - orpMin <= 50) near = near || 'ORP near the bottom of its range at last test';
+    else if(orpMax - orp <= 50) near = near || 'ORP near the top of its range at last test';
+  }
+  if(out) return { color: 'red', reason: out };
+  var ageDays = (Date.now() - new Date(last.started_at).getTime()) / 86400000;
+  if(ageDays > 7) return { color: 'yellow', reason: 'No visit in the last 7 days' };
+  if(near) return { color: 'yellow', reason: near };
+  return { color: 'green', reason: (ph != null || orp != null) ? 'In range at last test' : 'Visited recently — no chemistry logged' };
+}
+
+/* Geocoding: free Nominatim (OpenStreetMap), at most one request per
+   second, results cached in localStorage keyed by the exact address
+   text so an address is only looked up once per device. Successful
+   lookups are cached permanently; "not found" results are cached for
+   7 days (an address fixed later in Customers is a different key and
+   is looked up fresh anyway); network failures are NOT cached, so
+   they retry the next time the Map view opens. */
+function geoCache(){
+  try { return JSON.parse(localStorage.getItem('cf_geocache') || '{}'); } catch(e){ return {}; }
+}
+function geoCacheSet(address, val){
+  try { var c = geoCache(); c[address] = val; localStorage.setItem('cf_geocache', JSON.stringify(c)); } catch(e){}
+}
+
+function initMap(){
+  if(mapState.map){
+    setTimeout(function(){ if(mapState.map) mapState.map.invalidateSize(); }, 50);
+    return;
+  }
+  mapState.map = L.map('map-el');
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  }).addTo(mapState.map);
+  mapState.layer = L.layerGroup().addTo(mapState.map);
+  // Placeholder view until the first pin lands (fitMapToPins replaces it).
+  mapState.map.setView([39.5, -98.35], 4);
+  setTimeout(function(){ if(mapState.map) mapState.map.invalidateSize(); }, 50);
+}
+
+function renderMap(){
+  var status = $('map-status');
+  if(typeof L === 'undefined'){
+    status.textContent = 'The map library could not load (offline?). Your customers are still in the Customers tab.';
+    return;
+  }
+  initMap();
+  startMapWatch();
+  status.textContent = 'Loading customers…';
+  var q = sb.from('customers').select('*')
+    .eq('business_id', me.business_id).eq('active', true)
+    .order('name');
+  if(me.role === 'tech') q = q.eq('technician_id', me.id);
+  q.then(function(r){
+    if(r.error){ status.textContent = 'Could not load customers (offline?).'; return; }
+    var customers = r.data || [];
+    var ids = customers.map(function(c){ return c.id; });
+    var lastP = ids.length
+      ? sb.from('visits').select('customer_id, ph, orp, started_at').eq('business_id', me.business_id)
+          .in('customer_id', ids).order('started_at', { ascending: false })
+        .then(function(v){ return v.data || []; })
+      : Promise.resolve([]);
+    lastP.then(function(visits){
+      var lastByCust = {};
+      visits.forEach(function(v){ if(!lastByCust[v.customer_id]) lastByCust[v.customer_id] = v; });
+      drawMapPins(customers, lastByCust);
+      status.textContent = customers.length ? '' : 'No customers to show yet.';
+    });
+  });
+}
+
+function drawMapPins(customers, lastByCust){
+  mapState.gen++;
+  mapState.entries = customers.map(function(c){
+    var last = lastByCust[c.id] || null;
+    return { customer: c, last: last, prio: mapPriority(c, last), gen: mapState.gen, placed: false, unplaced: null };
+  });
+  mapState.pending = [];
+  mapState.fitted = false;
+  if(mapState.layer) mapState.layer.clearLayers();
+  var cache = geoCache();
+  mapState.entries.forEach(function(e){
+    var addr = (e.customer.address || '').trim();
+    if(!addr){ e.unplaced = 'No address on file'; return; }
+    var hit = cache[addr];
+    if(hit && hit.lat != null){ placePin(e, hit.lat, hit.lng); return; }
+    if(hit && hit.fail && (Date.now() - hit.fail) < 7 * 86400000){ e.unplaced = 'Address not found'; return; }
+    mapState.pending.push(e);
+  });
+  drawUnplaced();
+  fitMapToPins();
+  processGeoQueue();
+}
+
+function placePin(e, lat, lng){
+  e.placed = true;
+  var icon = L.divIcon({
+    className: 'cf-pin',
+    html: '<div class="cf-pin-dot" style="background:' + MAP_PIN_COLORS[e.prio.color] + '"></div>',
+    iconSize: [22, 22], iconAnchor: [11, 11]
+  });
+  var marker = L.marker([lat, lng], { icon: icon }).addTo(mapState.layer);
+  var node = document.createElement('div');
+  var lastLine = e.last
+    ? '<div class="muted">Last test ' + new Date(e.last.started_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) +
+      (e.last.ph != null ? ' · pH ' + esc(e.last.ph) : '') +
+      (e.last.orp != null ? ' · ORP ' + esc(e.last.orp) : '') + '</div>'
+    : '';
+  node.innerHTML = '<strong>' + esc(e.customer.name) + '</strong>' +
+    '<div class="muted">' + esc(e.customer.address || '') + '</div>' +
+    '<div>' + esc(e.prio.reason) + '</div>' + lastLine +
+    '<div class="rowbtns"><button class="ghost small" type="button">Open customer</button></div>';
+  node.querySelector('button').addEventListener('click', function(){
+    if(mapState.map) mapState.map.closePopup();
+    openCustomerDetail(e.customer);
+  });
+  marker.bindPopup(node);
+}
+
+function fitMapToPins(){
+  if(!mapState.map || !mapState.layer || mapState.fitted) return;
+  var layers = mapState.layer.getLayers();
+  if(!layers.length) return;
+  if(layers.length === 1) mapState.map.setView(layers[0].getLatLng(), 12);
+  else mapState.map.fitBounds(mapState.layer.getBounds().pad(0.15));
+  mapState.fitted = true;
+}
+
+function drawUnplaced(){
+  var list = mapState.entries.filter(function(e){ return e.unplaced; });
+  $('map-unplaced').innerHTML = list.length
+    ? '<div class="card"><h3>Couldn\'t place on map</h3>' + list.map(function(e){
+        return '<div class="muted">• ' + esc(e.customer.name) + ' — ' + esc(e.unplaced) + (e.customer.address ? ' (' + esc(e.customer.address) + ')' : '') + '</div>';
+      }).join('') + '</div>'
+    : '';
+}
+
+function processGeoQueue(){
+  if(mapState.geoBusy) return;
+  var e = mapState.pending.shift();
+  if(!e) return;
+  mapState.geoBusy = true;
+  // Nominatim usage policy: at most one request per second.
+  var wait = Math.max(0, 1100 - (Date.now() - mapState.lastGeoAt));
+  setTimeout(function(){
+    mapState.lastGeoAt = Date.now();
+    var addr = (e.customer.address || '').trim();
+    fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q=' + encodeURIComponent(addr))
+      .then(function(r){ return r.json(); })
+      .then(function(rows){
+        if(rows && rows.length){
+          var lat = parseFloat(rows[0].lat), lng = parseFloat(rows[0].lon);
+          geoCacheSet(addr, { lat: lat, lng: lng });
+          if(e.gen === mapState.gen){ placePin(e, lat, lng); fitMapToPins(); }
+        } else {
+          geoCacheSet(addr, { fail: Date.now() });
+          if(e.gen === mapState.gen){ e.unplaced = 'Address not found'; drawUnplaced(); }
+        }
+      })
+      .catch(function(){
+        // Network failure: not cached — retried next time the Map opens.
+        if(e.gen === mapState.gen){ e.unplaced = 'Could not look up the address (offline?)'; drawUnplaced(); }
+      })
+      .then(function(){
+        mapState.geoBusy = false;
+        processGeoQueue();
+      });
+  }, wait);
+}
+
+/* Live location: a one-shot center on "My location", plus a live dot
+   kept current by watchPosition ONLY while the Map view is open
+   (stopMapWatch runs on every navigation away). The position is never
+   sent to the server and never stored. */
+function drawMyDot(lat, lng){
+  if(!mapState.map) return;
+  if(mapState.myDot){ mapState.myDot.setLatLng([lat, lng]); return; }
+  mapState.myDot = L.circleMarker([lat, lng], { radius: 8, color: '#fff', weight: 2, fillColor: '#1a73e8', fillOpacity: 1 }).addTo(mapState.map);
+  mapState.myDot.bindPopup('You are here');
+}
+function startMapWatch(){
+  if(mapState.watchId != null || !navigator.geolocation) return;
+  mapState.locMsgShown = false;
+  try {
+    mapState.watchId = navigator.geolocation.watchPosition(function(p){
+      drawMyDot(p.coords.latitude, p.coords.longitude);
+    }, function(){
+      if(!mapState.locMsgShown){
+        mapState.locMsgShown = true;
+        $('map-locmsg').textContent = 'Location is off for this app — the map still works. Allow location access and tap My location to see where you are.';
+      }
+    }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 20000 });
+  } catch(e){ mapState.watchId = null; }
+}
+function stopMapWatch(){
+  if(mapState.watchId != null && navigator.geolocation){
+    try { navigator.geolocation.clearWatch(mapState.watchId); } catch(e){}
+  }
+  mapState.watchId = null;
+}
+$('btn-map-loc').addEventListener('click', function(){
+  $('map-locmsg').textContent = '';
+  if(!navigator.geolocation){ $('map-locmsg').textContent = 'This device does not provide location.'; return; }
+  navigator.geolocation.getCurrentPosition(function(p){
+    drawMyDot(p.coords.latitude, p.coords.longitude);
+    if(mapState.map) mapState.map.setView([p.coords.latitude, p.coords.longitude], 14);
+    startMapWatch();
+  }, function(){
+    $('map-locmsg').textContent = 'Could not get your location — check that location access is allowed for this app.';
+  }, { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 });
 });
 
 /* ---------------- init ---------------- */
