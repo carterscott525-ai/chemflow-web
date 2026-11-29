@@ -1594,7 +1594,8 @@ function notifyPairing(c){
     var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
       'action=pairingSync&slug=' + encodeURIComponent(c.slug) +
       '&token=' + encodeURIComponent(c.dashboard_token || '') +
-      '&probe=' + encodeURIComponent(probe) + '&dispenser=' + encodeURIComponent(disp);
+      '&probe=' + encodeURIComponent(probe) + '&dispenser=' + encodeURIComponent(disp) +
+      '&name=' + encodeURIComponent(c.name || '') + '&address=' + encodeURIComponent(c.address || '');
     fetch(url, { credentials: 'omit', redirect: 'follow' }).catch(function(){});
   });
 }
