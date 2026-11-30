@@ -1729,6 +1729,7 @@ function drawPairState(){
   $('cd-disp-id').value = d ? d.device_id : '';
   $('btn-unpair-probe').classList.toggle('hidden', !p);
   $('btn-unpair-disp').classList.toggle('hidden', !d);
+  drawPairRefresh();
 }
 function pairDevice(type){
   if(!detailCustomer) return;
@@ -1902,6 +1903,58 @@ $('btn-cd-refresh').addEventListener('click', function(){
     if(!live.latest){ $('cd-live-status').textContent = 'No new reading — the probe hasn\u2019t reported yet.'; return; }
     renderLiveTiles(live);
     $('cd-live-status').textContent = 'Updated ' + liveWhen(live.latest.time);
+  });
+});
+
+/* ---------------- Phase 8c: refresh at the device pairing point ---------------- */
+// A second Refresh button lives in the customer detail's Devices
+// card, right next to the Probe ID field, so right after pairing or
+// REASSIGNING a probe the employer can verify on the spot that the
+// probe is reporting for this customer. It reuses fetchLive with
+// refresh=1 — the exact endpoint call the live section's Refresh
+// makes. The Devices card is owner-only and only exists on an
+// existing customer's page, so the button never appears during
+// customer creation. The endpoint resolves the probe from the SAVED
+// pairing, so if the ID typed in the form differs from the saved
+// probe ID the refresh is refused with a "save first" note instead
+// of silently testing the old probe.
+var pairRefreshFlight = 0; // bumped to invalidate in-flight refreshes
+function drawPairRefresh(){
+  // Called at the end of drawPairState(), which runs every time the
+  // pairing state is redrawn (customer opened, paired, unpaired):
+  // any earlier refresh result is stale by then, so clear it,
+  // invalidate an in-flight call, and re-arm the button.
+  pairRefreshFlight++;
+  var btn = $('btn-cd-pair-refresh');
+  btn.disabled = false;
+  var status = $('cd-pair-refresh-status');
+  status.textContent = '';
+  var c = detailCustomer;
+  var show = !!(c && detailDevices.probe && business && business.device_endpoint && c.dashboard_token);
+  btn.classList.toggle('hidden', !show);
+  status.classList.toggle('hidden', !show);
+}
+$('btn-cd-pair-refresh').addEventListener('click', function(){
+  var c = detailCustomer;
+  if(!c || !detailDevices.probe) return;
+  var saved = String(detailDevices.probe.device_id || '').trim();
+  var typed = ($('cd-probe-id').value || '').trim();
+  var status = $('cd-pair-refresh-status');
+  if(typed !== saved){
+    status.textContent = 'Save the new device ID first, then refresh.';
+    return;
+  }
+  if(!business || !business.device_endpoint || !c.dashboard_token) return;
+  var btn = $('btn-cd-pair-refresh');
+  var flight = ++pairRefreshFlight;
+  btn.disabled = true;
+  status.textContent = 'Refreshing\u2026';
+  fetchLive(c, true, function(err, live){
+    if(flight !== pairRefreshFlight || detailCustomer !== c) return;
+    btn.disabled = false;
+    if(err || !live || live.error){ status.textContent = 'Refresh failed — try again in a couple of minutes.'; return; }
+    if(!live.latest){ status.textContent = 'No reading yet — the probe hasn\u2019t reported.'; return; }
+    status.textContent = 'Live probe · ' + liveWhen(live.latest.time) + ' — pH ' + liveFmt(live.latest.ph, 2) + ', ORP ' + liveFmt(live.latest.orp, 0);
   });
 });
 
