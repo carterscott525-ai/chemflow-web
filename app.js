@@ -451,7 +451,13 @@ function drawRoute(payload, note){
     } else if(done){
       action = ' <span class="chip done">Visited today</span>';
     } else {
-      action = '<div class="rowbtns"><button class="ghost" data-act="checkin" data-cust="' + c.id + '">Check In</button></div>';
+      var enrouteBtn = '';
+      if(c.notify_arrival_mode === 'before'){
+        enrouteBtn = enrouteSent(c.id)
+          ? '<button class="ghost" disabled>Heads-up sent</button>'
+          : '<button class="ghost" data-act="enroute" data-cust="' + c.id + '">On my way</button>';
+      }
+      action = '<div class="rowbtns">' + enrouteBtn + '<button class="ghost" data-act="checkin" data-cust="' + c.id + '">Check In</button></div>';
     }
     html += '<div class="card stopcard" data-cust="' + c.id + '">' +
       '<h3>' + esc(c.name) + '</h3>' +
@@ -478,6 +484,10 @@ function drawRoute(payload, note){
       if(act === 'checkin'){
         btn.disabled = true; btn.textContent = 'Checking in…';
         doCheckin(cust).then(function(){ renderRoute(); });
+      } else if(act === 'enroute'){
+        btn.disabled = true; btn.textContent = 'Sending…';
+        tapOnMyWay(cust);
+        renderRoute();
       } else if(act === 'details'){
         openCheckin(cust, payload);
       } else if(act === 'checkout'){
@@ -537,6 +547,34 @@ function notifyVisitEmail(visitId, event){
     var p = sb.functions.invoke('visit-email', { body: { visit_id: visitId, event: event || 'checkout' } });
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
+}
+// "On my way" heads-up (Phase 6b): for customers whose arrival mode
+// is 'before', the tech taps the button on the route card and the
+// backend emails the customer that the tech is ~15 minutes out
+// (visit-email Edge Function, event 'enroute'). Fire-and-forget
+// like notifyVisitEmail; the backend guards it to once per customer
+// per day. A local flag flips the button to "Heads-up sent" for the
+// rest of the day; offline taps are queued and flushed on reconnect.
+function notifyEnroute(customerId){
+  try {
+    var p = sb.functions.invoke('visit-email', { body: { customer_id: customerId, tech_id: me.id, event: 'enroute' } });
+    if(p && p.catch) p.catch(function(){});
+  } catch(e){ /* ignore */ }
+}
+function enrouteKey(customerId){ return 'cf_enroute_' + customerId + '_' + dateKey(); }
+function enrouteSent(customerId){
+  try { return !!localStorage.getItem(enrouteKey(customerId)); } catch(e){ return false; }
+}
+function markEnrouteSent(customerId){
+  try { localStorage.setItem(enrouteKey(customerId), '1'); } catch(e){}
+}
+function tapOnMyWay(customer){
+  markEnrouteSent(customer.id);
+  if(!navigator.onLine){
+    queueAdd({ type: 'enroute', customerId: customer.id, queuedAt: Date.now() }).then(function(){ updateQueueBar(); });
+  } else {
+    notifyEnroute(customer.id);
+  }
 }
 function doCheckoutFor(customer, openInfo){
   var finished = new Date();
@@ -853,6 +891,11 @@ function flushQueue(){
             clearLocalOpen(item.customerId, item.visitId);
             notifyVisitEmail(item.visitId, 'checkout');
           });
+        } else if(item.type === 'enroute'){
+          // Fire-and-forget like the online path — notifyEnroute
+          // swallows its own failures, and the backend's per-day
+          // guard makes a duplicate flush harmless.
+          op = Promise.resolve().then(function(){ notifyEnroute(item.customerId); });
         } else {
           // Legacy queue item (pre one-tap): a whole visit saved in one go.
           op = Promise.all((item.photoDataUrls || []).map(dataURLToBlob)).then(function(blobs){
@@ -908,6 +951,17 @@ function renderCustomers(){
     });
   });
 }
+// Phase 6: the customer form's arrival heads-up radio group.
+function arrivalModeValue(){
+  var r = document.querySelector('input[name="cf-arrival"]:checked');
+  return r ? r.value : 'at';
+}
+function setArrivalMode(v){
+  var target = (v === 'before' || v === 'off') ? v : 'at';
+  Array.prototype.forEach.call(document.querySelectorAll('input[name="cf-arrival"]'), function(r){
+    r.checked = (r.value === target);
+  });
+}
 function fillCustomerForm(c){
   editingCustomerId = c.id;
   $('cust-form-title').textContent = 'Edit customer';
@@ -917,6 +971,10 @@ function fillCustomerForm(c){
   $('cf-tech').value = c.technician_id || '';
   $('cf-phmin').value = c.ph_min; $('cf-phmax').value = c.ph_max;
   $('cf-orpmin').value = c.orp_min; $('cf-orpmax').value = c.orp_max;
+  setArrivalMode(c.notify_arrival_mode);
+  $('cf-notify-checkout').checked = c.notify_checkout_email !== false;
+  $('cf-notify-dose').checked = c.notify_dose_email !== false;
+  $('cf-notify-alerts').checked = c.notify_alert_email !== false;
   $('btn-cust-cancel').classList.remove('hidden');
   window.scrollTo(0, document.body.scrollHeight);
 }
@@ -929,6 +987,10 @@ function resetCustomerForm(){
   $('cf-phmax').value = d.ph_max != null ? d.ph_max : 7.8;
   $('cf-orpmin').value = d.orp_min != null ? d.orp_min : 800;
   $('cf-orpmax').value = d.orp_max != null ? d.orp_max : 850;
+  setArrivalMode('at');
+  $('cf-notify-checkout').checked = true;
+  $('cf-notify-dose').checked = true;
+  $('cf-notify-alerts').checked = true;
   $('btn-cust-cancel').classList.add('hidden');
 }
 $('btn-cust-cancel').addEventListener('click', resetCustomerForm);
@@ -945,7 +1007,11 @@ $('btn-cust-save').addEventListener('click', function(){
     ph_min: num('cf-phmin') != null ? num('cf-phmin') : 7.2,
     ph_max: num('cf-phmax') != null ? num('cf-phmax') : 7.8,
     orp_min: num('cf-orpmin') != null ? num('cf-orpmin') : 800,
-    orp_max: num('cf-orpmax') != null ? num('cf-orpmax') : 850
+    orp_max: num('cf-orpmax') != null ? num('cf-orpmax') : 850,
+    notify_arrival_mode: arrivalModeValue(),
+    notify_checkout_email: $('cf-notify-checkout').checked,
+    notify_dose_email: $('cf-notify-dose').checked,
+    notify_alert_email: $('cf-notify-alerts').checked
   };
   if(!row.name){ showErr('cust-err','Name is required.'); return; }
   var finishSave = function(r){
