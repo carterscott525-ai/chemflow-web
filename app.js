@@ -523,9 +523,20 @@ function doCheckin(customer){
     return sb.from('visits').upsert(visit).then(function(r){
       if(r.error) return queued();
       setLocalOpen(customer.id, visitId, visit.started_at);
+      notifyVisitEmail(visitId, 'checkin');
       return info;
     }).catch(queued);
   });
+}
+// Fire-and-forget: ask the backend to email the customer about a
+// visit event (visit-email Edge Function, Phase 4/4b): 'checkin' =
+// technician has arrived, 'checkout' = service finished. Never blocks
+// or changes check-in/check-out — every failure is swallowed.
+function notifyVisitEmail(visitId, event){
+  try {
+    var p = sb.functions.invoke('visit-email', { body: { visit_id: visitId, event: event || 'checkout' } });
+    if(p && p.catch) p.catch(function(){});
+  } catch(e){ /* ignore */ }
 }
 function doCheckoutFor(customer, openInfo){
   var finished = new Date();
@@ -546,6 +557,7 @@ function doCheckoutFor(customer, openInfo){
     if(!navigator.onLine) return queued();
     return sb.from('visits').update(patch).eq('id', openInfo.visitId).then(function(r){
       if(r.error) return queued();
+      notifyVisitEmail(openInfo.visitId, 'checkout');
       doneLocal();
     }).catch(queued);
   });
@@ -602,6 +614,11 @@ function openCheckin(customer, routePayload){
   }).join('');
   $('ci-photoprev').innerHTML = '';
   $('ci-photos').value = '';
+  // Chemicals added always start blank for the visit being opened.
+  $('ci-chem-acid-amt').value = ''; $('ci-chem-acid-unit').value = 'fl oz';
+  $('ci-chem-chlorine-amt').value = ''; $('ci-chem-chlorine-unit').value = 'lbs';
+  $('ci-chem-alk-amt').value = ''; $('ci-chem-alk-unit').value = 'lbs';
+  $('ci-chem-custom-name').value = ''; $('ci-chem-custom-amt').value = ''; $('ci-chem-custom-unit').value = 'fl oz';
   refreshCiChrome();
   if(openInfo && navigator.onLine){
     var vid = openInfo.visitId;
@@ -666,6 +683,20 @@ function dataURLToBlob(d){
   return fetch(d).then(function(r){ return r.blob(); });
 }
 
+function collectChemicals(){
+  var out = [];
+  [['Acid', 'ci-chem-acid'], ['Chlorine', 'ci-chem-chlorine'], ['Alkalinity increaser', 'ci-chem-alk']].forEach(function(row){
+    var amt = num(row[1] + '-amt');
+    if(amt !== null && amt > 0) out.push({ name: row[0], amount: amt, unit: $(row[1] + '-unit').value });
+  });
+  var customName = $('ci-chem-custom-name').value.trim();
+  var customAmt = num('ci-chem-custom-amt');
+  if(customName && customAmt !== null && customAmt > 0){
+    out.push({ name: customName, amount: customAmt, unit: $('ci-chem-custom-unit').value });
+  }
+  return out;
+}
+
 function collectDetails(){
   return {
     fields: {
@@ -676,7 +707,8 @@ function collectDetails(){
     },
     checklist: ci.steps.map(function(s, i){
       return { step_label: s, done: $('ci-step-' + i).checked };
-    })
+    }),
+    chemicals: collectChemicals()
   };
 }
 
@@ -693,6 +725,22 @@ function saveDetailsOnline(visitId, details, photoBlobs){
           .then(function(rr){ if(rr.error) throw rr.error; });
       });
     });
+    // Chemicals added: replace-on-save like the checklist. Skipped
+    // entirely when the caller didn't supply them (legacy queue items
+    // flushed through submitVisitOnline never reach this function, and
+    // a details object without the key leaves existing rows alone).
+    if(details.chemicals !== undefined){
+      chain = chain.then(function(){
+        return sb.from('visit_chemicals').delete().eq('visit_id', visitId)
+          .then(function(rr){ if(rr.error) throw rr.error; });
+      });
+      (details.chemicals || []).forEach(function(c){
+        chain = chain.then(function(){
+          return sb.from('visit_chemicals').insert({ business_id: me.business_id, visit_id: visitId, chemical: c.name, amount: c.amount, unit: c.unit })
+            .then(function(rr){ if(rr.error) throw rr.error; });
+        });
+      });
+    }
     photoBlobs.forEach(function(blob, i){
       chain = chain.then(function(){
         var path = me.business_id + '/' + visitId + '/' + Date.now() + '-' + i + '.jpg';
@@ -760,7 +808,7 @@ $('btn-save-details').addEventListener('click', function(){
 });
 function queueDetails(visitId, details, photoBlobs){
   return Promise.all(photoBlobs.map(blobToDataURL)).then(function(urls){
-    return queueAdd({ type: 'details', visitId: visitId, fields: details.fields, checklist: details.checklist, photoDataUrls: urls, queuedAt: Date.now() });
+    return queueAdd({ type: 'details', visitId: visitId, fields: details.fields, checklist: details.checklist, chemicals: details.chemicals || [], photoDataUrls: urls, queuedAt: Date.now() });
   }).then(updateQueueBar);
 }
 $('btn-checkout').addEventListener('click', function(){
@@ -791,15 +839,19 @@ function flushQueue(){
       chain = chain.then(function(){
         var op;
         if(item.type === 'checkin'){
-          op = sb.from('visits').upsert(item.visit).then(function(r){ if(r.error) throw r.error; });
+          op = sb.from('visits').upsert(item.visit).then(function(r){
+            if(r.error) throw r.error;
+            notifyVisitEmail(item.visit.id, 'checkin');
+          });
         } else if(item.type === 'details'){
           op = Promise.all((item.photoDataUrls || []).map(dataURLToBlob)).then(function(blobs){
-            return saveDetailsOnline(item.visitId, { fields: item.fields, checklist: item.checklist }, blobs);
+            return saveDetailsOnline(item.visitId, { fields: item.fields, checklist: item.checklist, chemicals: item.chemicals || [] }, blobs);
           });
         } else if(item.type === 'checkout'){
           op = sb.from('visits').update(item.patch).eq('id', item.visitId).then(function(r){
             if(r.error) throw r.error;
             clearLocalOpen(item.customerId, item.visitId);
+            notifyVisitEmail(item.visitId, 'checkout');
           });
         } else {
           // Legacy queue item (pre one-tap): a whole visit saved in one go.
