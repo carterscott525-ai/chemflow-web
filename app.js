@@ -990,6 +990,7 @@ function renderCustomers(){
     customersCache = list;
     if(!list.length){
       $('cust-list').innerHTML = '<div class="card"><p class="muted">No customers yet.' + (isOwner ? ' Add the first one below.' : '') + '</p></div>';
+      renderDosePanel();
       return;
     }
     $('cust-list').innerHTML = list.map(function(c){
@@ -1013,6 +1014,7 @@ function renderCustomers(){
         if(c) openCustomerDetail(c);
       });
     });
+    renderDosePanel();
   });
 }
 // Phase 6: the customer form's arrival heads-up radio group.
@@ -1612,6 +1614,7 @@ function openCustomerDetail(c){
   renderDetailHistory();
   renderDetailDashboard(c);
   renderDetailDevices(c);
+  renderDetailLive(c);
   window.scrollTo(0, 0);
 }
 $('btn-back-customers').addEventListener('click', function(){ detailCustomer = null; showTab('customers'); });
@@ -1786,6 +1789,283 @@ function notifyPairing(c){
     fetch(url, { credentials: 'omit', redirect: 'follow' }).catch(function(){});
   });
 }
+
+/* ---------------- Phase 8: in-app live probe view + manual refresh ---------------- */
+// The Customer dashboard card in the customer detail carries a live
+// probe section — tiles plus a "Live probe · <time>" source line —
+// fed by the business's device endpoint, the same JSON the public
+// dashboard renders (dashboard.html is the reference for the shape:
+// latest {time, ph, orp, temp, tds, battery} + limits). The Refresh
+// button re-fetches with refresh=1, which makes the backend sync
+// this pool from the probe cloud before answering.
+var detailLiveFor = null; // customer id the live section is armed for
+function liveWhen(ms){
+  if(!ms) return '';
+  var d = new Date(ms);
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'America/Los_Angeles' }) + ' ' +
+    d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'America/Los_Angeles' });
+}
+function liveFmt(v, dec){ return (v === null || v === undefined || isNaN(Number(v))) ? '—' : Number(v).toFixed(dec); }
+function liveRate(v, min, max){
+  // Same rating rule as dashboard.html: in range / slightly off
+  // (within 15% of the span past a limit) / needs attention.
+  if(v === null || v === undefined) return 'No data';
+  if((min !== null && min !== undefined && v < min) || (max !== null && max !== undefined && v > max)){
+    var span = (max || v) - (min || 0);
+    var off = v < min ? (min - v) : (v - max);
+    return off > Math.abs(span) * 0.15 ? 'Needs attention' : 'Slightly off';
+  }
+  return 'In range';
+}
+function renderLiveTiles(live){
+  var x = (live && live.latest) || {};
+  var L = (live && live.limits) || {};
+  var tiles = [
+    { lbl: 'pH', v: x.ph, d: 2, min: L.phMin, max: L.phMax, rng: (L.phMin != null && L.phMax != null) ? L.phMin + '–' + L.phMax : '' },
+    { lbl: 'Sanitizer (ORP, mV)', v: x.orp, d: 0, min: L.orpMin, max: L.orpMax, rng: (L.orpMin != null && L.orpMax != null) ? L.orpMin + '–' + L.orpMax : '' },
+    { lbl: 'Water temp', v: x.temp, d: 1, min: L.tempMin, max: L.tempMax, rng: (L.tempMin || L.tempMax) ? ((L.tempMin || '') + '–' + (L.tempMax || '')) : '' },
+    { lbl: 'TDS (ppm)', v: x.tds, d: 0, min: null, max: L.tdsMax, rng: L.tdsMax ? 'under ' + L.tdsMax : '' },
+    { lbl: 'Sensor battery', v: x.battery, d: 0, min: L.batteryMin, max: null, rng: L.batteryMin ? 'above ' + L.batteryMin + '%' : '', suf: '%' }
+  ];
+  $('cd-live-src').textContent = x.time ? 'Live probe · ' + liveWhen(x.time) : 'Live probe · waiting for first reading';
+  $('cd-live-tiles').innerHTML = tiles.map(function(t){
+    var val = (t.v === null || t.v === undefined) ? '—' : liveFmt(t.v, t.d) + (t.suf || '');
+    var sub = [];
+    if(t.rng) sub.push('Target ' + t.rng);
+    sub.push(liveRate(t.v, t.min, t.max));
+    return '<div class="stat"><div class="n">' + esc(val) + '</div>' +
+      '<div class="l">' + esc(t.lbl) + '</div>' +
+      '<div class="muted" style="font-size:12px;">' + esc(sub.join(' · ')) + '</div></div>';
+  }).join('');
+}
+function fetchLive(c, refresh, done){
+  var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
+    'api=1&pool=' + encodeURIComponent(c.dashboard_token || '') + '&days=2' + (refresh ? '&refresh=1' : '');
+  fetch(url, { credentials: 'omit', redirect: 'follow' }).then(function(r){
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }).then(function(live){ done(null, live); }, function(e){ done(e); });
+}
+function renderDetailLive(c){
+  // Shown only when this customer has a probe paired (live tiles +
+  // Refresh) and/or a dispenser paired (Phase 8b dose button), and
+  // the business has a device endpoint configured; otherwise the
+  // section stays hidden and the detail view is exactly as before.
+  detailLiveFor = null;
+  detailDoseFor = null;
+  $('cd-live-wrap').classList.add('hidden');
+  $('cd-dose-row').classList.add('hidden');
+  disarmDoseBtn();
+  if(!c || !canUseDashboard(c)) return;
+  if(!business || !business.device_endpoint || !c.dashboard_token) return;
+  sb.from('devices').select('device_type').eq('customer_id', c.id).then(function(r){
+    if(detailCustomer !== c) return; // detail moved on while loading
+    if(r.error) return;
+    var hasProbe = false, hasDisp = false;
+    (r.data || []).forEach(function(d){
+      if(d.device_type === 'probe') hasProbe = true;
+      if(d.device_type === 'dispenser') hasDisp = true;
+    });
+    if(!hasProbe && !hasDisp) return;
+    detailLiveFor = c.id;
+    if(hasDisp) detailDoseFor = c.id;
+    $('cd-dose-row').classList.toggle('hidden', !hasDisp);
+    $('btn-cd-refresh').classList.toggle('hidden', !hasProbe);
+    $('cd-live-status').textContent = '';
+    $('cd-live-wrap').classList.remove('hidden');
+    if(!hasProbe){
+      $('cd-live-src').textContent = '';
+      $('cd-live-tiles').innerHTML = '';
+      return;
+    }
+    fetchLive(c, false, function(err, live){
+      if(detailCustomer !== c) return;
+      if(err || !live || live.error){
+        $('cd-live-src').textContent = 'Live probe · couldn\u2019t load right now';
+        $('cd-live-tiles').innerHTML = '';
+        return;
+      }
+      renderLiveTiles(live);
+    });
+  });
+}
+$('btn-cd-refresh').addEventListener('click', function(){
+  var c = detailCustomer;
+  if(!c || detailLiveFor !== c.id) return;
+  var btn = $('btn-cd-refresh');
+  btn.disabled = true;
+  $('cd-live-status').textContent = 'Refreshing\u2026';
+  fetchLive(c, true, function(err, live){
+    btn.disabled = false;
+    if(detailCustomer !== c) return;
+    if(err || !live || live.error){ $('cd-live-status').textContent = 'Refresh failed — try again in a couple of minutes.'; return; }
+    if(!live.latest){ $('cd-live-status').textContent = 'No new reading — the probe hasn\u2019t reported yet.'; return; }
+    renderLiveTiles(live);
+    $('cd-live-status').textContent = 'Updated ' + liveWhen(live.latest.time);
+  });
+});
+
+/* ---------------- Phase 8b: manual chlorine dosing ---------------- */
+// Dosing is physical, so the single-dose button needs a confirm
+// tap (arm for 5 seconds) before anything is sent. The backend
+// endpoint (deployed separately) does the real work: GET
+// <device_endpoint>?api=1&pool=<dashboard_token>&dose=1 runs the
+// pool's dispenser for that pool's own standard dose duration,
+// enforces the probe guards server-side, and notifies the customer
+// through the existing dose-notification path. It answers
+// {dosed:true} or {dosed:false, reason:<code>}. Both the customer
+// detail button and the Customers-view multi-dose panel go through
+// the one shared doseCustomer() helper.
+var detailDoseFor = null; // customer id the detail dose button is armed for
+var doseArmTimer = null;
+function doseReasonText(reason){
+  switch(reason){
+    case 'probe_offline': return 'The probe isn\u2019t connected, so dosing is blocked.';
+    case 'stale_reading': return 'The last probe reading is too old, so dosing is blocked. Try Refresh first.';
+    case 'probe_stuck': return 'The probe looks stuck, so dosing is blocked.';
+    case 'no_dispenser': return 'No dispenser is paired to this pool.';
+    case 'locked': return 'A dose was just started for this pool — wait a few minutes.';
+    default: return 'Dosing didn\u2019t start — try again.';
+  }
+}
+function doseCustomer(c, done){
+  var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
+    'api=1&pool=' + encodeURIComponent(c.dashboard_token || '') + '&dose=1';
+  fetch(url, { credentials: 'omit', redirect: 'follow' }).then(function(r){
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }).then(function(res){
+    if(res && res.dosed) done({ dosed: true });
+    else done({ dosed: false, reason: (res && res.reason) || 'error' });
+  }, function(){ done({ dosed: false, reason: 'error' }); });
+}
+function disarmDoseBtn(){
+  var btn = $('btn-cd-dose');
+  if(doseArmTimer){ clearTimeout(doseArmTimer); doseArmTimer = null; }
+  if(btn){ btn.dataset.armed = ''; if(!btn.disabled) btn.textContent = 'Dose chlorine now'; }
+}
+$('btn-cd-dose').addEventListener('click', function(){
+  var c = detailCustomer;
+  if(!c || detailDoseFor !== c.id) return;
+  var btn = $('btn-cd-dose');
+  if(btn.dataset.armed !== '1'){
+    // First tap only arms the button — dosing is physical.
+    btn.dataset.armed = '1';
+    btn.textContent = 'Tap again to confirm dosing';
+    doseArmTimer = setTimeout(disarmDoseBtn, 5000);
+    return;
+  }
+  disarmDoseBtn();
+  btn.disabled = true;
+  $('cd-live-status').textContent = 'Starting dose\u2026';
+  doseCustomer(c, function(res){
+    btn.disabled = false;
+    btn.textContent = 'Dose chlorine now';
+    if(detailCustomer !== c) return;
+    $('cd-live-status').textContent = res.dosed
+      ? 'Dose started — running for this pool\u2019s standard time.'
+      : doseReasonText(res.reason);
+  });
+});
+
+/* ----- multi-select dosing panel (Customers view) ----- */
+// Lists every customer with a dispenser paired that this viewer
+// may dose: owners see all of them, techs only their assigned
+// customers. Doses run strictly one at a time (serial) so the
+// backend and the physical dispensers never get parallel hits.
+var dosePanelCustomers = [];
+var doseRunActive = false;
+function renderDosePanel(){
+  var card = $('dose-card');
+  dosePanelCustomers = [];
+  card.classList.add('hidden');
+  if(!business || !business.device_endpoint) return;
+  var isOwner = me.role === 'owner';
+  var visible = customersCache.filter(function(c){
+    return c.dashboard_token && (isOwner || c.technician_id === me.id);
+  });
+  if(!visible.length) return;
+  var ids = {};
+  visible.forEach(function(c){ ids[c.id] = c; });
+  sb.from('devices').select('customer_id').eq('business_id', me.business_id).eq('device_type', 'dispenser').then(function(r){
+    if(r.error) return;
+    var withDisp = {};
+    (r.data || []).forEach(function(d){ if(d.customer_id) withDisp[d.customer_id] = true; });
+    dosePanelCustomers = visible.filter(function(c){ return withDisp[c.id]; });
+    if(!dosePanelCustomers.length) return;
+    $('dose-list').innerHTML = dosePanelCustomers.map(function(c){
+      return '<label class="checkrow"><input type="checkbox" class="dose-check" value="' + c.id + '"><span>' + esc(c.name) + '</span></label>';
+    }).join('');
+    $('dose-all').checked = false;
+    $('dose-progress').textContent = '';
+    $('dose-results').innerHTML = '';
+    card.classList.remove('hidden');
+    Array.prototype.forEach.call(document.querySelectorAll('.dose-check'), function(box){
+      box.addEventListener('change', updateDoseCount);
+    });
+    updateDoseCount();
+  });
+}
+function doseSelectedCustomers(){
+  var picked = {};
+  Array.prototype.forEach.call(document.querySelectorAll('.dose-check'), function(box){
+    if(box.checked) picked[box.value] = true;
+  });
+  return dosePanelCustomers.filter(function(c){ return picked[c.id]; });
+}
+function updateDoseCount(){
+  var n = doseSelectedCustomers().length;
+  var btn = $('btn-dose-selected');
+  btn.textContent = 'Dose selected (' + n + ')';
+  btn.disabled = doseRunActive || n === 0;
+  var boxes = document.querySelectorAll('.dose-check');
+  var all = $('dose-all');
+  all.checked = boxes.length > 0 && n === boxes.length;
+}
+$('dose-all').addEventListener('change', function(){
+  var on = $('dose-all').checked;
+  Array.prototype.forEach.call(document.querySelectorAll('.dose-check'), function(box){ box.checked = on; });
+  updateDoseCount();
+});
+function doseSerial(list, onProgress, onDone){
+  // One dose at a time, in list order — never parallel.
+  var results = [];
+  var i = 0;
+  (function next(){
+    if(i >= list.length){ onDone(results); return; }
+    onProgress(i + 1, list.length);
+    doseCustomer(list[i], function(res){
+      results.push({ customer: list[i], result: res });
+      i++;
+      next();
+    });
+  })();
+}
+$('btn-dose-selected').addEventListener('click', function(){
+  if(doseRunActive) return;
+  var list = doseSelectedCustomers();
+  if(!list.length) return;
+  doseRunActive = true;
+  var btn = $('btn-dose-selected');
+  btn.disabled = true;
+  $('dose-all').disabled = true;
+  Array.prototype.forEach.call(document.querySelectorAll('.dose-check'), function(box){ box.disabled = true; });
+  $('dose-results').innerHTML = '';
+  doseSerial(list, function(n, total){
+    $('dose-progress').textContent = 'Dosing ' + n + ' of ' + total + '\u2026';
+  }, function(results){
+    doseRunActive = false;
+    $('dose-progress').textContent = '';
+    $('dose-all').disabled = false;
+    Array.prototype.forEach.call(document.querySelectorAll('.dose-check'), function(box){ box.disabled = false; });
+    $('dose-results').innerHTML = results.map(function(x){
+      var label = x.result.dosed ? 'Dosed' : doseReasonText(x.result.reason);
+      return '<div class="stepitem"><span style="flex:1">' + esc(x.customer.name) + '</span>' +
+        '<span class="chip' + (x.result.dosed ? ' done' : '') + '">' + esc(label) + '</span></div>';
+    }).join('');
+    updateDoseCount();
+  });
+});
 
 /* ---------------- Phase 3: my devices (Settings, owner-only) ---------------- */
 function renderDevices(){
