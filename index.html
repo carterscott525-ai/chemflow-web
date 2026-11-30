@@ -127,6 +127,37 @@
       <div id="route-list"></div>
       <div id="route-jobs"></div>
       <p class="muted" id="route-empty" class="hidden"></p>
+      <div class="card hidden" id="cov-form-card">
+        <h3>Request coverage</h3>
+        <div class="muted" id="cov-form-cust"></div>
+        <div class="err" id="cov-err"></div>
+        <label>Date</label>
+        <input id="cov-date" type="date">
+        <label>Reason (optional)</label>
+        <textarea id="cov-reason" placeholder="e.g. Day off, double-booked…"></textarea>
+        <p class="muted" id="cov-form-note">The closest techs on that day's route get asked first. The first to accept covers this stop (your employer approves, unless they've set approvals to automatic).</p>
+        <button class="primary" id="btn-cov-submit">Send request</button>
+        <div class="rowbtns"><button class="ghost" id="btn-cov-cancel">Cancel</button></div>
+      </div>
+    </div>
+
+    <!-- COVERAGE (Phase 7) -->
+    <div id="tab-coverage" class="hidden">
+      <h2 class="viewtitle">Coverage</h2>
+      <div class="err" id="cov-view-err"></div>
+      <div class="ok" id="cov-view-ok"></div>
+      <div class="card">
+        <h3 id="cov-for-me-title">Requests for me</h3>
+        <div id="cov-for-me"></div>
+      </div>
+      <div class="card">
+        <h3 id="cov-mine-title">My requests</h3>
+        <div id="cov-mine"></div>
+      </div>
+      <div class="card hidden" id="cov-approval-card">
+        <h3 id="cov-approvals-title">Waiting for approval</h3>
+        <div id="cov-approvals"></div>
+      </div>
     </div>
 
     <!-- CHECK-IN -->
@@ -456,6 +487,16 @@
         <button class="primary" id="btn-dev-add">Register device</button>
       </div>
       <div class="card">
+        <h3>Coverage approvals</h3>
+        <p class="muted">When a tech accepts a coverage request, who approves it before the stop moves to their route?</p>
+        <label class="checkrow"><input type="radio" name="cov-auto" value="manual" checked><span>Approve each request myself</span></label>
+        <label class="checkrow"><input type="radio" name="cov-auto" value="team"><span>Automatic for the whole team</span></label>
+        <label class="checkrow"><input type="radio" name="cov-auto" value="list"><span>Automatic for specific techs</span></label>
+        <div id="cov-auto-techs" class="hidden"></div>
+        <button class="primary" id="btn-cov-save">Save coverage approvals</button>
+        <div class="ok" id="cov-ok"></div>
+      </div>
+      <div class="card">
         <h3>About</h3>
         <p class="muted" id="about-line"></p>
       </div>
@@ -468,6 +509,7 @@
   <button data-tab="customers">Customers</button>
   <button data-tab="map">Map</button>
   <button data-tab="office">Office</button>
+  <button data-tab="coverage">Coverage</button>
   <button data-tab="team">Team</button>
   <button data-tab="settings">Settings</button>
 </nav>
