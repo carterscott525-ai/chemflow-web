@@ -228,6 +228,15 @@
     <div id="tab-customers" class="hidden">
       <h2 class="viewtitle">Customers</h2>
       <div id="cust-list"></div>
+      <div class="card hidden" id="dose-card">
+        <h3>Dose chlorine</h3>
+        <p class="muted">Starts each selected pool's dispenser for that pool's own standard dose time. Doses run one pool at a time.</p>
+        <label class="checkrow"><input type="checkbox" id="dose-all"><span>Select all</span></label>
+        <div id="dose-list"></div>
+        <div class="rowbtns"><button class="primary" id="btn-dose-selected" disabled>Dose selected (0)</button></div>
+        <div class="muted" id="dose-progress"></div>
+        <div id="dose-results" style="margin-top:8px;"></div>
+      </div>
       <div class="card" id="cust-form-card">
         <h3 id="cust-form-title">Add customer</h3>
         <div class="err" id="cust-err"></div>
@@ -381,6 +390,18 @@
           <a class="btnlink" id="cd-share-mail" href="#">Email the link</a>
         </div>
         <p class="muted">The customer opens their link — no login needed. The address alone shows nothing without the private link.</p>
+        <div id="cd-live-wrap" class="hidden">
+          <h3 style="margin-top:14px;">Live probe readings</h3>
+          <div class="muted" id="cd-live-src"></div>
+          <div class="stats" id="cd-live-tiles" style="margin-top:8px;"></div>
+          <div class="rowbtns">
+            <button class="ghost" id="btn-cd-refresh">Refresh probe data</button>
+          </div>
+          <div class="rowbtns hidden" id="cd-dose-row">
+            <button class="ghost" id="btn-cd-dose">Dose chlorine now</button>
+          </div>
+          <div class="muted" id="cd-live-status"></div>
+        </div>
       </div>
       <div class="card hidden" id="cd-devices-card">
         <h3>Devices</h3>
