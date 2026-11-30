@@ -156,6 +156,31 @@ function mergeData(base, live, days) {
   var visits = (base.manual && base.manual.visits) || [];
   var tests = visits.filter(function (v) { return v.time >= cutoff; }).map(mapTest);
   var lastTest = (base.manual && base.manual.latest) ? mapTest(base.manual.latest) : null;
+  // Service-visit notifications: completed visits from the backend join
+  // the live probe alerts in the Notifications card. Absent on older
+  // backends — default to none and the card behaves exactly as before.
+  var recentVisits = (base.manual && base.manual.recentVisits) || [];
+  var serviceNotifs = recentVisits.map(function (v) {
+    var chem = [];
+    if (v.ph !== null && v.ph !== undefined) chem.push('pH ' + fmt(v.ph, 1));
+    if (v.orp !== null && v.orp !== undefined) chem.push('ORP ' + fmt(v.orp, 0));
+    if (v.freeChlorine !== null && v.freeChlorine !== undefined) chem.push('Free Cl ' + fmt(v.freeChlorine, 1));
+    if (v.totalChlorine !== null && v.totalChlorine !== undefined) chem.push('Total Cl ' + fmt(v.totalChlorine, 1));
+    if (v.alkalinity !== null && v.alkalinity !== undefined) chem.push('Alkalinity ' + fmt(v.alkalinity, 0));
+    if (v.hardness !== null && v.hardness !== undefined) chem.push('Hardness ' + fmt(v.hardness, 0));
+    if (v.stabilizer !== null && v.stabilizer !== undefined) chem.push('Stabilizer ' + fmt(v.stabilizer, 0));
+    var msg;
+    if (chem.length) {
+      msg = chem.join(' · ') + (v.servicedBy ? ' — serviced by ' + v.servicedBy : '');
+    } else {
+      msg = 'Pool serviced' + (v.servicedBy ? ' by ' + v.servicedBy : '') +
+            (v.notes ? ' · ' + String(v.notes).slice(0, 140) : '');
+    }
+    return { title: 'Service visit completed', type: 'Service visit', time: v.time, message: msg };
+  });
+  var notifs = ((live && live.notifications) || []).concat(serviceNotifs)
+    .sort(function (a, b) { return (b.time || 0) - (a.time || 0); })
+    .slice(0, 20);
   return {
     pool: { customer: cust.name, address: cust.address, serviceDay: cust.service_day,
             technician: cust.technician,
@@ -166,7 +191,7 @@ function mergeData(base, live, days) {
     readings: (live && live.readings) || [],
     tests: tests,
     lastTest: lastTest,
-    notifications: (live && live.notifications) || [],
+    notifications: notifs,
     days: days,
     generated: Date.now()
   };
