@@ -66,6 +66,9 @@
   .empty { color: var(--muted); font-size: 14px; padding: 8px 0; }
   .center { text-align: center; padding: 60px 16px; color: var(--muted); }
   .src { font-size: 12px; color: var(--muted); margin: -6px 0 10px; }
+  .photostrip { display: flex; gap: 8px; flex-wrap: wrap; margin: 2px 0 12px; }
+  .photostrip a { display: block; }
+  .photostrip img { height: 84px; width: auto; max-width: 100%; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); display: block; }
   footer { text-align: center; color: var(--muted); font-size: 12px; padding: 8px 16px 28px; }
 </style>
 </head>
@@ -116,6 +119,11 @@ function resolveSlug() {
 
 function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = text; return e; }
 function fmt(v, d) { return (v === null || v === undefined) ? '—' : Number(v).toFixed(d); }
+function trimNum(v) { var n = Number(v); return isFinite(n) ? String(Math.round(n * 100) / 100) : String(v); }
+function addedText(chems) {
+  if (!chems || !chems.length) return '';
+  return 'Added: ' + chems.map(function (c) { return trimNum(c.amount) + ' ' + c.unit + ' ' + c.name; }).join(' · ');
+}
 function when(ms) { if (!ms) return '—'; var d = new Date(ms); return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); }
 function ago(ms) { if (!ms) return ''; var m = Math.round((Date.now() - ms) / 60000); if (m < 60) return m + ' min ago'; var h = Math.round(m / 60); if (h < 48) return h + ' hr ago'; return Math.round(h / 24) + ' days ago'; }
 function css(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
@@ -143,7 +151,7 @@ function mapTest(v) {
   return { time: v.time, ph: v.ph, orp: v.orp, tds: v.tds, temp: v.temp,
            freeChlorine: v.freeChlorine, totalChlorine: v.totalChlorine,
            alkalinity: v.alkalinity, hardness: v.hardness, stabilizer: v.stabilizer,
-           servicedBy: v.tech_name || '' };
+           servicedBy: v.tech_name || '', photoPaths: v.photoPaths || [] };
 }
 
 function mergeData(base, live, days) {
@@ -169,11 +177,14 @@ function mergeData(base, live, days) {
     if (v.alkalinity !== null && v.alkalinity !== undefined) chem.push('Alkalinity ' + fmt(v.alkalinity, 0));
     if (v.hardness !== null && v.hardness !== undefined) chem.push('Hardness ' + fmt(v.hardness, 0));
     if (v.stabilizer !== null && v.stabilizer !== undefined) chem.push('Stabilizer ' + fmt(v.stabilizer, 0));
+    var added = addedText(v.chemicals);
     var msg;
     if (chem.length) {
-      msg = chem.join(' · ') + (v.servicedBy ? ' — serviced by ' + v.servicedBy : '');
+      msg = chem.join(' · ') + (added ? ' · ' + added : '') +
+            (v.servicedBy ? ' — serviced by ' + v.servicedBy : '');
     } else {
-      msg = 'Pool serviced' + (v.servicedBy ? ' by ' + v.servicedBy : '') +
+      msg = 'Pool serviced' + (added ? ' · ' + added : '') +
+            (v.servicedBy ? ' by ' + v.servicedBy : '') +
             (v.notes ? ' · ' + String(v.notes).slice(0, 140) : '');
     }
     return { title: 'Service visit completed', type: 'Service visit', time: v.time, message: msg };
@@ -216,6 +227,49 @@ function load(days) {
   }).then(function (res) {
     if (res) render(mergeData(res.base, res.live, days));
   }).catch(function () { showError('We couldn\u2019t load your pool data right now. Please refresh in a minute.'); });
+}
+
+// Visit photos (test-strip shots etc.) live in a private bucket, so the
+// page trades the visit's storage paths for short-lived signed URLs via
+// the dashboard-media function, which re-checks the slug + token and
+// that each path belongs to this customer. Any failure is silent —
+// the results card simply shows no strip.
+function loadPhotoStrip(card, visits) {
+  var paths = [];
+  visits.forEach(function (v) {
+    (v.photoPaths || []).forEach(function (p) { if (paths.indexOf(p) < 0) paths.push(p); });
+  });
+  if (!paths.length) return;
+  fetch(CF.url + '/functions/v1/dashboard-media', {
+    method: 'POST',
+    headers: { 'apikey': CF.anonKey, 'Authorization': 'Bearer ' + CF.anonKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ slug: SLUG, token: TOKEN, paths: paths })
+  }).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(function (res) {
+      var urls = (res && res.urls) || {};
+      // Group the visits' photos by calendar date, newest first (the
+      // visits arrive newest-first already).
+      var groups = [], byDay = {};
+      visits.forEach(function (v) {
+        var mine = (v.photoPaths || []).filter(function (p) { return urls[p]; });
+        if (!mine.length) return;
+        var day = new Date(v.time).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+        if (!byDay[day]) { byDay[day] = []; groups.push({ day: day, paths: byDay[day] }); }
+        mine.forEach(function (p) { if (byDay[day].indexOf(p) < 0) byDay[day].push(p); });
+      });
+      if (!groups.length) return;
+      card.appendChild(el('div', 'src', 'Visit photos'));
+      groups.forEach(function (g) {
+        card.appendChild(el('div', 'src', g.day));
+        var strip = el('div', 'photostrip');
+        g.paths.forEach(function (p) {
+          var a = el('a'); a.href = urls[p]; a.target = '_blank'; a.rel = 'noopener';
+          var img = el('img'); img.src = urls[p]; img.alt = 'Visit photo'; img.loading = 'lazy';
+          a.appendChild(img); strip.appendChild(a);
+        });
+        card.appendChild(strip);
+      });
+    }).catch(function () { /* silent — no strip */ });
 }
 
 function showError(msg) {
@@ -323,6 +377,7 @@ function render(d) {
       tb.appendChild(tr);
     });
     tw.appendChild(tb); tc.appendChild(tw);
+    loadPhotoStrip(tc, rows);
   }
   app.appendChild(tc);
 
