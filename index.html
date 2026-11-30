@@ -159,6 +159,23 @@
         <p class="muted" id="ci-prefill-note"></p>
       </div>
       <div class="card">
+        <h3>Chemicals added</h3>
+        <div class="grid2">
+          <div><label>Acid — amount</label><input id="ci-chem-acid-amt" type="number" step="0.1" inputmode="decimal"></div>
+          <div><label>Unit</label><select id="ci-chem-acid-unit"><option>fl oz</option><option>oz</option><option>lbs</option><option>gal</option></select></div>
+          <div><label>Chlorine — amount</label><input id="ci-chem-chlorine-amt" type="number" step="0.1" inputmode="decimal"></div>
+          <div><label>Unit</label><select id="ci-chem-chlorine-unit"><option>fl oz</option><option>oz</option><option selected>lbs</option><option>gal</option></select></div>
+          <div><label>Alkalinity increaser — amount</label><input id="ci-chem-alk-amt" type="number" step="0.1" inputmode="decimal"></div>
+          <div><label>Unit</label><select id="ci-chem-alk-unit"><option>fl oz</option><option>oz</option><option selected>lbs</option><option>gal</option></select></div>
+        </div>
+        <label>Other chemical</label>
+        <div class="grid3">
+          <div><input id="ci-chem-custom-name" type="text" placeholder="Name"></div>
+          <div><input id="ci-chem-custom-amt" type="number" step="0.1" inputmode="decimal" placeholder="Amount"></div>
+          <div><select id="ci-chem-custom-unit"><option>fl oz</option><option>oz</option><option>lbs</option><option>gal</option></select></div>
+        </div>
+      </div>
+      <div class="card">
         <h3>Checklist</h3>
         <div id="ci-checklist"></div>
       </div>
