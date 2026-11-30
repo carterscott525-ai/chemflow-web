@@ -220,6 +220,14 @@
           <div><label>ORP min</label><input id="cf-orpmin" type="number"></div>
           <div><label>ORP max</label><input id="cf-orpmax" type="number"></div>
         </div>
+        <h3>Notifications</h3>
+        <label>Arrival heads-up</label>
+        <label class="checkrow"><input type="radio" name="cf-arrival" value="at" checked><span>When the tech arrives</span></label>
+        <label class="checkrow"><input type="radio" name="cf-arrival" value="before"><span>15 minutes before arrival</span></label>
+        <label class="checkrow"><input type="radio" name="cf-arrival" value="off"><span>Off</span></label>
+        <label class="checkrow"><input type="checkbox" id="cf-notify-checkout" checked><span>Service complete email</span></label>
+        <label class="checkrow"><input type="checkbox" id="cf-notify-dose" checked><span>Chlorine dosed email</span></label>
+        <label class="checkrow"><input type="checkbox" id="cf-notify-alerts" checked><span>Pool problem alerts</span></label>
         <button class="primary" id="btn-cust-save">Save customer</button>
         <div class="rowbtns"><button class="ghost hidden" id="btn-cust-cancel">Cancel edit</button></div>
       </div>
