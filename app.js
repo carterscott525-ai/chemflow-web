@@ -19,6 +19,10 @@ var profilesMap = {};   // id -> profile
 var template = null;    // checklist template row
 var ci = null;          // active check-in state
 var editingCustomerId = null;
+var coverageRequests = [];    // Phase 7: coverage_requests rows for my business
+var coverageCandidates = [];  // Phase 7: coverage_candidates rows for those requests
+var covCustomers = {};        // Phase 7: id -> customer (names for the Coverage view)
+var covFormCustomer = null;   // Phase 7: customer the coverage form is open for
 
 function $(id){ return document.getElementById(id); }
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
@@ -320,6 +324,7 @@ function enterApp(){
     $('about-line').textContent = business.name + ' · Signed in as ' + me.email + ' · Role: ' + me.role;
     loadProfiles().then(function(){
       loadTemplate();
+      loadCoverage();
       showTab('route');
       renderRoute();
       renderCustomers();
@@ -348,7 +353,7 @@ function showTab(name){
   if(name === 'settings' && me && me.role !== 'owner') name = 'route';
   // The live location watch runs only while the Map view is open.
   if(name !== 'map') stopMapWatch();
-  ['route','customers','map','office','team','settings'].forEach(function(t){
+  ['route','customers','map','office','coverage','team','settings'].forEach(function(t){
     $('tab-' + t).classList.toggle('hidden', t !== name);
   });
   $('tab-checkin').classList.add('hidden');
@@ -360,8 +365,9 @@ function showTab(name){
   if(name === 'customers') renderCustomers();
   if(name === 'map') renderMap();
   if(name === 'office') renderOffice();
+  if(name === 'coverage') renderCoverage();
   if(name === 'team') renderTeam();
-  if(name === 'settings'){ renderSteps(); renderDefaults(); renderTypes(); renderDevices(); }
+  if(name === 'settings'){ renderSteps(); renderDefaults(); renderTypes(); renderDevices(); renderCoverageSettings(); }
 }
 document.querySelectorAll('nav.tabs button').forEach(function(b){
   b.addEventListener('click', function(){ showTab(b.getAttribute('data-tab')); });
@@ -379,6 +385,56 @@ function renderRoute(){
   q.then(function(r){
     if(r.error){ renderRouteFromCache('Could not load stops (offline?). Showing the last saved list.'); return; }
     var customers = r.data || [];
+    // Phase 7: approved coverage for TODAY moves stops between routes
+    // before anything else reads the list.
+    applyCoverageToRoute(customers).then(function(finalCustomers){
+      finishRenderRoute(finalCustomers, bounds);
+    });
+  });
+}
+// Phase 7 route override. The route view renders TODAY only (the
+// customers query above is filtered to today's weekday), so approved
+// coverage applies exactly when its service_date is today: the stop
+// leaves the requester's route and joins the covering tech's route
+// (fetched separately for techs, whose base query only returns their
+// own assigned customers). Owners see every customer either way, so
+// for them the stop is just tagged. Any failure leaves the plain
+// route untouched.
+function applyCoverageToRoute(customers){
+  return sb.from('coverage_requests').select('*')
+    .eq('business_id', me.business_id).eq('status', 'approved').eq('service_date', dateKey())
+    .then(function(cr){
+      var reqs = cr.data || [];
+      if(!reqs.length) return customers;
+      var byId = {};
+      customers.forEach(function(c){ byId[c.id] = c; });
+      var extra = [];
+      reqs.forEach(function(req){
+        var cust = byId[req.customer_id];
+        if(me.role === 'tech' && req.requester_id === me.id && req.accepted_by !== me.id){
+          // My stop, covered by someone else today: not on my route.
+          if(cust){
+            customers = customers.filter(function(c){ return c.id !== req.customer_id; });
+            delete byId[req.customer_id];
+          }
+        } else if(req.accepted_by === me.id){
+          if(cust) cust._coveringFor = profName(req.requester_id);
+          else extra.push(req);
+        } else if(cust){
+          cust._coveredByName = profName(req.accepted_by);
+        }
+      });
+      if(!extra.length) return customers;
+      var fetches = extra.map(function(req){
+        return sb.from('customers').select('*').eq('id', req.customer_id).single().then(function(r2){
+          if(r2.data){ r2.data._coveringFor = profName(req.requester_id); customers.push(r2.data); }
+        });
+      });
+      return Promise.all(fetches).then(function(){ return customers; });
+    })
+    .catch(function(){ return customers; });
+}
+function finishRenderRoute(customers, bounds){
     var ids = customers.map(function(c){ return c.id; });
     var visitedP = ids.length
       ? sb.from('visits').select('id, customer_id, ph, orp, tds, temp, fc, tc, ta, th, stabilizer, notes, started_at, finished_at').eq('business_id', me.business_id)
@@ -412,7 +468,6 @@ function renderRoute(){
       drawRoute(payload);
       renderRouteJobs();
     });
-  });
 }
 function renderRouteFromCache(note){
   $('route-jobs').innerHTML = '';
@@ -443,6 +498,9 @@ function drawRoute(payload, note){
       ? '<span class="chip">Last: pH ' + esc(last.ph) + ' · ORP ' + esc(last.orp == null ? '—' : last.orp) + '</span>'
       : '<span class="chip">No readings yet</span>';
     var techName = c.technician_id && payload.profilesMap[c.technician_id] ? payload.profilesMap[c.technician_id].name || payload.profilesMap[c.technician_id].email : 'Unassigned';
+    var covTag = '';
+    if(c._coveringFor) covTag = '<span class="chip done">Covering for ' + esc(c._coveringFor) + '</span>';
+    else if(c._coveredByName) covTag = '<span class="chip">Covered by ' + esc(c._coveredByName) + ' today</span>';
     var action = '';
     if(openInfo){
       action = ' <span class="chip done">Checked in · ' + esc(fmtTime(openInfo.startedAt)) + '</span>' +
@@ -457,13 +515,17 @@ function drawRoute(payload, note){
           ? '<button class="ghost" disabled>Heads-up sent</button>'
           : '<button class="ghost" data-act="enroute" data-cust="' + c.id + '">On my way</button>';
       }
-      action = '<div class="rowbtns">' + enrouteBtn + '<button class="ghost" data-act="checkin" data-cust="' + c.id + '">Check In</button></div>';
+      var covBtn = '';
+      if(c.technician_id === me.id && !c._coveringFor){
+        covBtn = '<div class="rowbtns"><button class="ghost" data-act="coverage" data-cust="' + c.id + '">Request coverage</button></div>';
+      }
+      action = '<div class="rowbtns">' + enrouteBtn + '<button class="ghost" data-act="checkin" data-cust="' + c.id + '">Check In</button></div>' + covBtn;
     }
     html += '<div class="card stopcard" data-cust="' + c.id + '">' +
       '<h3>' + esc(c.name) + '</h3>' +
       '<div class="muted">' + esc(c.address || '') + '</div>' +
       '<div class="muted">Tech: ' + esc(techName) + '</div>' +
-      chip + action +
+      chip + covTag + action +
       '</div>';
   });
   $('route-list').innerHTML = html;
@@ -488,6 +550,8 @@ function drawRoute(payload, note){
         btn.disabled = true; btn.textContent = 'Sending…';
         tapOnMyWay(cust);
         renderRoute();
+      } else if(act === 'coverage'){
+        openCoverageForm(cust);
       } else if(act === 'details'){
         openCheckin(cust, payload);
       } else if(act === 'checkout'){
@@ -620,7 +684,7 @@ function openCheckin(customer, routePayload){
     : (localRec ? { visitId: localRec.visitId, startedAt: localRec.startedAt } : null);
   ci = { customer: customer, visitId: openInfo ? openInfo.visitId : null, startedAt: openInfo ? new Date(openInfo.startedAt) : null, photos: [], steps: steps };
   stopMapWatch();
-  ['route','customers','map','office','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  ['route','customers','map','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-customer').classList.add('hidden');
   $('tab-checkin').classList.remove('hidden');
   $('ci-name').textContent = customer.name;
@@ -1532,7 +1596,7 @@ function renderReports(){
 function openCustomerDetail(c){
   detailCustomer = c;
   stopMapWatch();
-  ['route','customers','map','office','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  ['route','customers','map','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-checkin').classList.add('hidden');
   $('tab-customer').classList.remove('hidden');
   document.querySelectorAll('nav.tabs button').forEach(function(b){ b.classList.remove('active'); });
@@ -1817,6 +1881,440 @@ $('btn-type-add').addEventListener('click', function(){
 });
 $('btn-types-save').addEventListener('click', function(){
   saveSettings({ service_types: editTypes || [] }, 'types-ok');
+});
+
+/* ---------------- coverage (Phase 7) ---------------- */
+// A tech asks the team to cover one of their customers on a date.
+// Candidates are the other profiles in the business, ranked by how
+// close the pool is to their route that weekday (geocoded with the
+// Map's Nominatim cache); the top 3 are recorded as candidates and
+// emailed. First accept claims the request; the employer approves
+// unless the business's coverage_auto setting makes that tech's
+// acceptances automatic. Approved coverage moves the stop on the
+// route for that date (see applyCoverageToRoute).
+var WEEKDAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+function profName(id){
+  var p = id && profilesMap[id];
+  return p ? (p.name || p.email || 'A tech') : 'A tech';
+}
+function dateKeyOf(d){ return d.toLocaleDateString('en-CA'); } // YYYY-MM-DD local
+function fmtServiceDate(ds){
+  var d = new Date(ds + 'T12:00:00');
+  return d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+}
+function nextServiceDate(dayName){
+  var d = new Date(); d.setHours(0, 0, 0, 0);
+  var idx = WEEKDAY_NAMES.indexOf(dayName || '');
+  if(idx < 0) return dateKeyOf(d);
+  d.setDate(d.getDate() + ((idx - d.getDay() + 7) % 7));
+  return dateKeyOf(d);
+}
+function loadCoverage(){
+  return Promise.all([
+    sb.from('coverage_requests').select('*').eq('business_id', me.business_id)
+      .order('created_at', { ascending: false })
+      .then(function(r){ return r.data || []; }),
+    sb.from('coverage_candidates').select('*')
+      .then(function(r){ return r.data || []; }),
+    sb.from('customers').select('id, name, address, service_day').eq('business_id', me.business_id)
+      .then(function(r){ return r.data || []; })
+  ]).then(function(res){
+    coverageRequests = res[0];
+    var ids = {};
+    coverageRequests.forEach(function(r){ ids[r.id] = true; });
+    // RLS already scopes candidates to my business; the filter just
+    // drops any row whose request failed to load.
+    coverageCandidates = res[1].filter(function(c){ return ids[c.request_id]; });
+    covCustomers = {};
+    res[2].forEach(function(c){ covCustomers[c.id] = c; });
+  }).catch(function(){});
+}
+function notifyCoverageEmail(requestId, event){
+  try {
+    var p = sb.functions.invoke('coverage-email', { body: { request_id: requestId, event: event } });
+    if(p && p.catch) p.catch(function(){});
+  } catch(e){ /* ignore */ }
+}
+
+/* Candidate ranking: reuse the Map's geocode cache (geoCache /
+   geoCacheSet, keyed by exact address text). Cache misses are
+   fetched from Nominatim one at a time, sharing the Map's 1.1s
+   spacing timestamp, and cached the same way. */
+var geoChain = Promise.resolve();
+function geocodeAddress(address){
+  var addr = (address || '').trim();
+  if(!addr) return Promise.resolve(null);
+  var hit = geoCache()[addr];
+  if(hit && hit.lat != null) return Promise.resolve({ lat: hit.lat, lng: hit.lng });
+  if(hit && hit.fail && (Date.now() - hit.fail) < 7 * 86400000) return Promise.resolve(null);
+  var run = geoChain.then(function(){
+    var h2 = geoCache()[addr];
+    if(h2 && h2.lat != null) return { lat: h2.lat, lng: h2.lng };
+    if(h2 && h2.fail && (Date.now() - h2.fail) < 7 * 86400000) return null;
+    var wait = Math.max(0, 1100 - (Date.now() - (mapState.lastGeoAt || 0)));
+    return new Promise(function(res){ setTimeout(res, wait); }).then(function(){
+      mapState.lastGeoAt = Date.now();
+      return fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q=' + encodeURIComponent(addr))
+        .then(function(r){ return r.json(); })
+        .then(function(rows){
+          if(rows && rows.length){
+            var pt = { lat: parseFloat(rows[0].lat), lng: parseFloat(rows[0].lon) };
+            geoCacheSet(addr, pt);
+            return pt;
+          }
+          geoCacheSet(addr, { fail: Date.now() });
+          return null;
+        })
+        .catch(function(){ return null; });
+    });
+  });
+  geoChain = run.then(function(){}, function(){});
+  return run;
+}
+function haversineKm(a, b){
+  var R = 6371;
+  var dLat = (b.lat - a.lat) * Math.PI / 180;
+  var dLng = (b.lng - a.lng) * Math.PI / 180;
+  var s = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(a.lat * Math.PI / 180) * Math.cos(b.lat * Math.PI / 180) *
+    Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+function computeCoverageCandidates(customer, serviceDate){
+  var weekday = new Date(serviceDate + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long' });
+  return sb.from('customers').select('*').eq('business_id', me.business_id).eq('active', true)
+    .then(function(r){
+      var all = r.data || [];
+      var others = Object.keys(profilesMap).map(function(id){ return profilesMap[id]; })
+        .filter(function(p){ return p.id !== me.id; });
+      return geocodeAddress(customer.address).then(function(targetPt){
+        if(!targetPt){
+          // The pool itself can't be placed: no distances for anyone.
+          var byName = others.slice().sort(function(a, b){ return profName(a.id).localeCompare(profName(b.id)); });
+          return byName.slice(0, 3).map(function(p, i){ return { tech_id: p.id, rank: i + 1, distance_km: null }; });
+        }
+        var jobs = others.map(function(p){
+          var stops = all.filter(function(c){
+            return c.technician_id === p.id && c.service_day === weekday && c.id !== customer.id;
+          });
+          if(!stops.length) return Promise.resolve({ tech_id: p.id, distance_km: null });
+          return Promise.all(stops.map(function(s){ return geocodeAddress(s.address); })).then(function(pts){
+            var best = null;
+            pts.forEach(function(pt){
+              if(pt){ var d = haversineKm(targetPt, pt); if(best === null || d < best) best = d; }
+            });
+            return { tech_id: p.id, distance_km: best === null ? null : Math.round(best * 10) / 10 };
+          });
+        });
+        return Promise.all(jobs).then(function(rows){
+          rows.sort(function(a, b){
+            if(a.distance_km === null && b.distance_km === null) return profName(a.tech_id).localeCompare(profName(b.tech_id));
+            if(a.distance_km === null) return 1;
+            if(b.distance_km === null) return -1;
+            if(a.distance_km !== b.distance_km) return a.distance_km - b.distance_km;
+            return profName(a.tech_id).localeCompare(profName(b.tech_id));
+          });
+          return rows.slice(0, 3).map(function(row, i){
+            return { tech_id: row.tech_id, rank: i + 1, distance_km: row.distance_km };
+          });
+        });
+      });
+    });
+}
+
+/* Request form (opened from a route card) */
+function openCoverageForm(customer){
+  covFormCustomer = customer;
+  $('cov-form-cust').textContent = customer.name + (customer.address ? ' · ' + customer.address : '');
+  $('cov-date').value = nextServiceDate(customer.service_day);
+  $('cov-reason').value = '';
+  showErr('cov-err', '');
+  $('cov-form-card').classList.remove('hidden');
+  $('cov-form-card').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+$('btn-cov-cancel').addEventListener('click', function(){
+  covFormCustomer = null;
+  $('cov-form-card').classList.add('hidden');
+});
+$('btn-cov-submit').addEventListener('click', function(){
+  if(!covFormCustomer) return;
+  var customer = covFormCustomer;
+  var serviceDate = $('cov-date').value;
+  var reason = $('cov-reason').value.trim() || null;
+  showErr('cov-err', '');
+  if(!serviceDate){ showErr('cov-err', 'Pick a date.'); return; }
+  var btn = $('btn-cov-submit');
+  btn.disabled = true; btn.textContent = 'Finding closest techs…';
+  var reset = function(){ btn.disabled = false; btn.textContent = 'Send request'; };
+  computeCoverageCandidates(customer, serviceDate).then(function(cands){
+    if(!cands.length){
+      showErr('cov-err', 'No one else is on your team to ask yet.');
+      reset();
+      return null;
+    }
+    return sb.from('coverage_requests').insert({
+      business_id: me.business_id, requester_id: me.id, customer_id: customer.id,
+      service_date: serviceDate, reason: reason, status: 'open'
+    }).select().single().then(function(r){
+      if(r.error){ showErr('cov-err', r.error.message); return null; }
+      var req = r.data;
+      var rows = cands.map(function(c){
+        return { request_id: req.id, tech_id: c.tech_id, rank: c.rank, distance_km: c.distance_km, status: 'notified' };
+      });
+      return sb.from('coverage_candidates').insert(rows).then(function(r2){
+        if(r2.error){ showErr('cov-err', r2.error.message); return null; }
+        notifyCoverageEmail(req.id, 'requested');
+        return req;
+      });
+    });
+  }).then(function(req){
+    reset();
+    if(req){
+      covFormCustomer = null;
+      $('cov-form-card').classList.add('hidden');
+      showTab('coverage');
+    }
+  }).catch(function(){
+    reset();
+    showErr('cov-err', 'Could not send the request. Check your connection and try again.');
+  });
+});
+
+/* Coverage view */
+function covStatusChip(req){
+  var labels = {
+    open: 'Open — waiting for a tech to accept',
+    pending_approval: 'Accepted — waiting for approval',
+    approved: 'Approved',
+    denied: 'Denied',
+    cancelled: 'Cancelled'
+  };
+  var cls = req.status === 'approved' ? 'chip done'
+    : (req.status === 'denied' || req.status === 'cancelled' ? 'chip warn' : 'chip');
+  return '<span class="' + cls + '">' + esc(labels[req.status] || req.status) + '</span>';
+}
+function covCustName(id){
+  var c = covCustomers[id];
+  return c ? c.name : 'A customer';
+}
+function renderCoverage(){
+  showErr('cov-view-err', ''); showOk('cov-view-ok', '');
+  loadCoverage().then(function(){
+    var reqById = {};
+    coverageRequests.forEach(function(r){ reqById[r.id] = r; });
+
+    /* Requests for me */
+    var actionable = 0;
+    var forMeHtml = '';
+    coverageCandidates.filter(function(c){ return c.tech_id === me.id; }).forEach(function(cand){
+      var req = reqById[cand.request_id];
+      if(!req) return;
+      var head = '<h3>' + esc(covCustName(req.customer_id)) + '</h3>' +
+        '<div class="muted">' + esc(fmtServiceDate(req.service_date)) + ' · Asked by ' + esc(profName(req.requester_id)) + '</div>' +
+        (req.reason ? '<div class="muted">“' + esc(req.reason) + '”</div>' : '');
+      if(cand.status === 'notified' && req.status === 'open'){
+        actionable++;
+        var dist = cand.distance_km != null
+          ? '<div class="muted">About ' + esc(cand.distance_km) + ' km from your closest stop that day</div>'
+          : '';
+        forMeHtml += '<div class="stopcard" style="cursor:default">' + head + dist +
+          '<div class="rowbtns"><button class="ghost" data-cov="accept" data-req="' + req.id + '">Accept</button>' +
+          '<button class="ghost" data-cov="decline" data-req="' + req.id + '">Decline</button></div></div>';
+      } else if(cand.status === 'accepted'){
+        forMeHtml += '<div class="stopcard" style="cursor:default">' + head +
+          '<div>You accepted</div>' + covStatusChip(req) + '</div>';
+      } else if(cand.status === 'declined' && req.status === 'open'){
+        forMeHtml += '<div class="stopcard" style="cursor:default">' + head +
+          '<div class="muted">You declined</div></div>';
+      }
+    });
+    $('cov-for-me-title').textContent = 'Requests for me' + (actionable ? ' (' + actionable + ')' : '');
+    $('cov-for-me').innerHTML = forMeHtml ||
+      '<p class="muted">No one has asked you to cover a stop. Requests from your team show up here.</p>';
+
+    /* My requests */
+    var mine = coverageRequests.filter(function(r){ return r.requester_id === me.id; });
+    var mineActive = mine.filter(function(r){ return r.status === 'open' || r.status === 'pending_approval'; }).length;
+    $('cov-mine-title').textContent = 'My requests' + (mineActive ? ' (' + mineActive + ' active)' : '');
+    $('cov-mine').innerHTML = mine.length ? mine.map(function(req){
+      var line = '<div class="stopcard" style="cursor:default"><h3>' + esc(covCustName(req.customer_id)) + '</h3>' +
+        '<div class="muted">' + esc(fmtServiceDate(req.service_date)) + '</div>' +
+        (req.reason ? '<div class="muted">“' + esc(req.reason) + '”</div>' : '') +
+        (req.accepted_by ? '<div class="muted">Accepted by ' + esc(profName(req.accepted_by)) + '</div>' : '') +
+        '<div>' + covStatusChip(req) + '</div>';
+      if(req.status === 'open' || req.status === 'pending_approval'){
+        line += '<div class="rowbtns"><button class="ghost" data-cov="cancel" data-req="' + req.id + '">Cancel request</button></div>';
+      }
+      return line + '</div>';
+    }).join('') : '<p class="muted">You have not asked for coverage. Use “Request coverage” on one of your stops.</p>';
+
+    /* Employer approvals */
+    var card = $('cov-approval-card');
+    if(me.role === 'owner'){
+      card.classList.remove('hidden');
+      var pending = coverageRequests.filter(function(r){ return r.status === 'pending_approval'; });
+      var open = coverageRequests.filter(function(r){ return r.status === 'open'; });
+      $('cov-approvals-title').textContent = 'Waiting for approval' + (pending.length ? ' (' + pending.length + ')' : '');
+      var techOptions = function(req, selected){
+        var opts = '<option value="">Assign to…</option>';
+        Object.keys(profilesMap).forEach(function(id){
+          if(id === req.requester_id) return;
+          opts += '<option value="' + id + '"' + (id === selected ? ' selected' : '') + '>' + esc(profName(id)) + '</option>';
+        });
+        return opts;
+      };
+      var html = '';
+      pending.forEach(function(req){
+        html += '<div class="stopcard" style="cursor:default"><h3>' + esc(covCustName(req.customer_id)) + '</h3>' +
+          '<div class="muted">' + esc(fmtServiceDate(req.service_date)) + ' · Asked by ' + esc(profName(req.requester_id)) +
+          ' · Accepted by ' + esc(profName(req.accepted_by)) + '</div>' +
+          (req.reason ? '<div class="muted">“' + esc(req.reason) + '”</div>' : '') +
+          '<div class="rowbtns"><button class="ghost" data-cov="approve" data-req="' + req.id + '">Approve</button>' +
+          '<button class="ghost" data-cov="deny" data-req="' + req.id + '">Deny</button></div>' +
+          '<label>Or assign to someone else</label><select data-covassign="' + req.id + '">' + techOptions(req, req.accepted_by) + '</select>' +
+          '<div class="rowbtns"><button class="ghost" data-cov="assign" data-req="' + req.id + '">Assign &amp; approve</button></div></div>';
+      });
+      open.forEach(function(req){
+        html += '<div class="stopcard" style="cursor:default"><h3>' + esc(covCustName(req.customer_id)) + '</h3>' +
+          '<div class="muted">' + esc(fmtServiceDate(req.service_date)) + ' · Asked by ' + esc(profName(req.requester_id)) + ' · No taker yet</div>' +
+          (req.reason ? '<div class="muted">“' + esc(req.reason) + '”</div>' : '') +
+          '<label>Assign coverage directly</label><select data-covassign="' + req.id + '">' + techOptions(req, null) + '</select>' +
+          '<div class="rowbtns"><button class="ghost" data-cov="assign" data-req="' + req.id + '">Assign &amp; approve</button></div></div>';
+      });
+      $('cov-approvals').innerHTML = html ||
+        '<p class="muted">Nothing waiting. Accepted coverage requests land here when approvals are manual.</p>';
+    } else {
+      card.classList.add('hidden');
+    }
+
+    Array.prototype.forEach.call(document.querySelectorAll('[data-cov]'), function(btn){
+      btn.addEventListener('click', function(){
+        var reqId = btn.getAttribute('data-req');
+        var act = btn.getAttribute('data-cov');
+        btn.disabled = true;
+        if(act === 'accept') covAccept(reqId);
+        else if(act === 'decline') covDecline(reqId);
+        else if(act === 'approve') covDecide(reqId, true);
+        else if(act === 'deny') covDecide(reqId, false);
+        else if(act === 'cancel') covCancel(reqId);
+        else if(act === 'assign'){
+          var sel = document.querySelector('[data-covassign="' + reqId + '"]');
+          covAssign(reqId, sel ? sel.value : '');
+        }
+      });
+    });
+  });
+}
+function covAccept(reqId){
+  // Claim first: the update only lands while the request is still
+  // open, so a second tech accepting at the same moment gets no row
+  // back and is told it is already covered.
+  sb.from('coverage_requests').update({ accepted_by: me.id })
+    .eq('id', reqId).eq('status', 'open').select()
+    .then(function(r){
+      if(r.error){ showErr('cov-view-err', r.error.message); renderCoverage(); return; }
+      if(!r.data || !r.data.length){
+        showErr('cov-view-err', 'Already covered — someone else accepted first.');
+        renderCoverage();
+        return;
+      }
+      sb.from('coverage_candidates').update({ status: 'accepted' })
+        .eq('request_id', reqId).eq('tech_id', me.id)
+        .then(function(){
+          var s = (business && business.settings) || {};
+          var mode = s.coverage_auto || 'manual';
+          var list = s.coverage_auto_techs || [];
+          var auto = mode === 'team' || (mode === 'list' && list.indexOf(me.id) >= 0);
+          var patch = auto
+            ? { status: 'approved', decided_at: new Date().toISOString(), decided_by: null }
+            : { status: 'pending_approval' };
+          sb.from('coverage_requests').update(patch).eq('id', reqId).then(function(r2){
+            if(!r2.error){
+              notifyCoverageEmail(reqId, auto ? 'approved' : 'accepted');
+              showOk('cov-view-ok', auto ? 'You are covering this stop — approved automatically.' : 'Accepted — sent to your employer for approval.');
+            }
+            renderCoverage();
+            renderRoute();
+          });
+        });
+    });
+}
+function covDecline(reqId){
+  sb.from('coverage_candidates').update({ status: 'declined' })
+    .eq('request_id', reqId).eq('tech_id', me.id)
+    .then(function(){ renderCoverage(); });
+}
+function covDecide(reqId, approve){
+  var patch = approve
+    ? { status: 'approved', decided_by: me.id, decided_at: new Date().toISOString() }
+    : { status: 'denied', decided_by: me.id, decided_at: new Date().toISOString() };
+  sb.from('coverage_requests').update(patch).eq('id', reqId).then(function(r){
+    if(!r.error) notifyCoverageEmail(reqId, approve ? 'approved' : 'denied');
+    renderCoverage();
+    renderRoute();
+  });
+}
+function covAssign(reqId, techId){
+  if(!techId){ showErr('cov-view-err', 'Pick a tech to assign first.'); renderCoverage(); return; }
+  sb.from('coverage_requests')
+    .update({ accepted_by: techId, status: 'approved', decided_by: me.id, decided_at: new Date().toISOString() })
+    .eq('id', reqId).in('status', ['open', 'pending_approval']).select()
+    .then(function(r){
+      if(r.error){ showErr('cov-view-err', r.error.message); renderCoverage(); return; }
+      if(r.data && r.data.length){
+        sb.from('coverage_candidates').update({ status: 'accepted' })
+          .eq('request_id', reqId).eq('tech_id', techId).then(function(){});
+        notifyCoverageEmail(reqId, 'approved');
+        showOk('cov-view-ok', 'Assigned and approved.');
+      }
+      renderCoverage();
+      renderRoute();
+    });
+}
+function covCancel(reqId){
+  sb.from('coverage_requests').update({ status: 'cancelled' })
+    .eq('id', reqId).in('status', ['open', 'pending_approval'])
+    .then(function(){ renderCoverage(); renderRoute(); });
+}
+
+/* Coverage approval settings (owner Settings) */
+function covAutoMode(){
+  var el = document.querySelector('input[name="cov-auto"]:checked');
+  return el ? el.value : 'manual';
+}
+function drawCovAutoTechs(){
+  var wrap = $('cov-auto-techs');
+  if(!wrap) return;
+  var listMode = covAutoMode() === 'list';
+  wrap.classList.toggle('hidden', !listMode);
+  if(!listMode) return;
+  // Keep in-progress checks if the list is redrawn after a mode flip.
+  var current = {};
+  var existing = wrap.querySelectorAll('input[type="checkbox"]');
+  Array.prototype.forEach.call(existing, function(cb){ current[cb.getAttribute('data-covtech')] = cb.checked; });
+  var saved = ((business && business.settings && business.settings.coverage_auto_techs) || []);
+  var techs = Object.keys(profilesMap).map(function(id){ return profilesMap[id]; })
+    .filter(function(p){ return p.role === 'tech'; });
+  wrap.innerHTML = techs.length ? techs.map(function(p){
+    var on = existing.length ? !!current[p.id] : saved.indexOf(p.id) >= 0;
+    return '<label class="checkrow"><input type="checkbox" data-covtech="' + p.id + '"' + (on ? ' checked' : '') + '><span>' + esc(p.name || p.email) + '</span></label>';
+  }).join('') : '<p class="muted">No technicians yet — invite your team first.</p>';
+}
+function renderCoverageSettings(){
+  var s = (business && business.settings) || {};
+  var mode = s.coverage_auto || 'manual';
+  Array.prototype.forEach.call(document.querySelectorAll('input[name="cov-auto"]'), function(r){
+    r.checked = r.value === mode;
+    r.onchange = drawCovAutoTechs;
+  });
+  drawCovAutoTechs();
+}
+$('btn-cov-save').addEventListener('click', function(){
+  var techs = [];
+  Array.prototype.forEach.call(document.querySelectorAll('[data-covtech]'), function(cb){
+    if(cb.checked) techs.push(cb.getAttribute('data-covtech'));
+  });
+  saveSettings({ coverage_auto: covAutoMode(), coverage_auto_techs: techs }, 'cov-ok');
 });
 
 /* ---------------- map (priority pins + live location dot) ---------------- */
