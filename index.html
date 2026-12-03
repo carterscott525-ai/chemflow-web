@@ -125,6 +125,7 @@
     <!-- ROUTE -->
     <div id="tab-route">
       <h2 class="viewtitle" id="route-title">Today's Stops</h2>
+      <div class="card hidden" id="invite-banner">You have a team invitation — tap to view it in the Team tab.</div>
       <div id="route-list"></div>
       <div id="route-jobs"></div>
       <p class="muted" id="route-empty" class="hidden"></p>
@@ -457,6 +458,17 @@
     <!-- TEAM -->
     <div id="tab-team" class="hidden">
       <h2 class="viewtitle">Team</h2>
+      <div class="card hidden" id="invitations-card">
+        <h3>Invitations</h3>
+        <div class="err" id="myinv-err"></div>
+        <div class="ok" id="myinv-ok"></div>
+        <div id="invitations-list"></div>
+      </div>
+      <div class="card" id="my-teams-card">
+        <h3>Your teams</h3>
+        <div class="err" id="teams-err"></div>
+        <div id="my-teams-list"></div>
+      </div>
       <div id="team-list"></div>
       <div class="card" id="invite-card">
         <h3>Invite a technician</h3>
@@ -465,7 +477,7 @@
         <label>Technician's email</label>
         <input id="inv-email" type="email" placeholder="tech@email.com">
         <button class="primary" id="btn-invite">Send invite</button>
-        <p class="muted">They create a free account with that email and join your business automatically.</p>
+        <p class="muted">They get an email invitation. With a free account under that email the invitation is waiting in their Team tab — new accounts join your business automatically.</p>
         <div id="inv-pending"></div>
       </div>
     </div>

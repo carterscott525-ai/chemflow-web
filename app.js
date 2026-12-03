@@ -13,7 +13,11 @@ var sb = window.supabase.createClient(window.CF_CONFIG.url, window.CF_CONFIG.ano
 // per business in Settings.
 var DEFAULT_STEPS = ["Check probe is online", "Log chemistry (pH, ORP, chlorine)", "Check dispenser status", "Add service notes"];
 
-var me = null;          // profile row
+var me = null;          // ACTIVE membership row (Phase 11: profiles = memberships)
+var memberships = [];   // Phase 11: all of the user's membership rows, one per team
+var myInvites = [];     // Phase 11: pending invites for my email [{invite, bizName}]
+var myUid = null;       // Phase 11: auth user id (profiles.user_id)
+var myEmail = '';       // Phase 11: signed-in email (invites match on it)
 var business = null;    // business row
 var profilesMap = {};   // id -> profile
 var template = null;    // checklist template row
@@ -239,24 +243,57 @@ $('btn-reset-save').addEventListener('click', function(){
   });
 });
 
+/* ---------------- memberships (Phase 11) ----------------
+   profiles is now a membership table: one row per (user, team),
+   keyed by user_id = auth uid, with is_active marking the team the
+   app is acting as. `me` is the ACTIVE membership row; me.id is the
+   membership id (what customers.technician_id, visits.tech_id etc.
+   reference) and me.business_id the active team. The auth uid lives
+   in myUid — never confuse the two. */
+function pickActiveMembership(list){
+  if(!list || !list.length) return null;
+  for(var i = 0; i < list.length; i++){ if(list[i].is_active) return list[i]; }
+  return list[0];
+}
+function loadMemberships(user){
+  return sb.from('profiles').select('*').eq('user_id', user.id).order('created_at').then(function(pr){
+    memberships = pr.data || [];
+    var active = pickActiveMembership(memberships);
+    if(active && !active.is_active){
+      // Rows exist but none is flagged active (e.g. an invite was
+      // accepted while another team held the flag, then that flag was
+      // lost). Flag the first so my_business_id() has exactly one
+      // answer; fire-and-forget — the local row is already consistent.
+      active.is_active = true;
+      sb.from('profiles').update({ is_active: true }).eq('id', active.id).then(function(){});
+    }
+    return active;
+  });
+}
+
 function boot(){
   if(isRecoveryLink()){ showResetCard(); return; }
   sb.auth.getUser().then(function(r){
     if(r.error || !r.data.user){ return; }
     var user = r.data.user;
-    sb.from('profiles').select('*').eq('id', user.id).maybeSingle().then(function(pr){
-      if(pr.data){ me = pr.data; enterApp(); return; }
-      // No profile yet: invited?
+    myUid = user.id;
+    myEmail = user.email || '';
+    loadMemberships(user).then(function(active){
+      if(active){ me = active; enterApp(); return; }
+      // No memberships yet: invited?
       sb.from('invites').select('*').eq('email', user.email).then(function(inv){
         if(inv.data && inv.data.length){
           var invite = inv.data[0];
           var pend = {};
           try { pend = JSON.parse(localStorage.getItem('cf_pending_biz') || '{}'); } catch(e){}
-          var prof = { id: user.id, business_id: invite.business_id, role: invite.role, email: user.email, name: pend.name || user.email.split('@')[0] };
+          // First membership: keep id = uid (the pre-Phase 11 shape)
+          // and add the Phase 11 identity fields.
+          var prof = { id: user.id, user_id: user.id, business_id: invite.business_id, role: invite.role, email: user.email, name: pend.name || user.email.split('@')[0], is_active: true };
           sb.from('profiles').insert(prof).then(function(ins){
             if(ins.error){ showErr('auth-err', ins.error.message); return; }
             me = prof;
-            sb.from('invites').delete().eq('id', invite.id);
+            memberships = [prof];
+            sb.from('invites').delete().eq('id', invite.id).then(function(){});
             localStorage.removeItem('cf_pending_biz');
             enterApp();
           });
@@ -295,10 +332,11 @@ function showSetupCard(user){
       : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(ch){ var r = (Math.random() * 16) | 0; var v = ch === 'x' ? r : ((r & 0x3) | 0x8); return v.toString(16); });
     sb.from('businesses').insert({ id: bizId, name: bizName, owner_email: user.email }).then(function(b){
       if(b.error){ showErr('setup-err', b.error.message); return; }
-      var prof = { id: user.id, business_id: bizId, role: 'owner', email: user.email, name: myName || user.email.split('@')[0] };
+      var prof = { id: user.id, user_id: user.id, business_id: bizId, role: 'owner', email: user.email, name: myName || user.email.split('@')[0], is_active: true };
       sb.from('profiles').insert(prof).then(function(ins){
         if(ins.error){ showErr('setup-err', ins.error.message); return; }
         me = prof;
+        memberships = [prof];
         sb.from('checklist_templates').insert({ business_id: bizId, name: 'Standard Visit', steps: DEFAULT_STEPS }).then(function(){
           localStorage.removeItem('cf_pending_biz');
           wrap.remove();
@@ -325,6 +363,7 @@ function enterApp(){
     loadProfiles().then(function(){
       loadTemplate();
       loadCoverage();
+      loadMyInvites();
       showTab('route');
       renderRoute();
       renderCustomers();
@@ -361,7 +400,7 @@ function showTab(name){
   document.querySelectorAll('nav.tabs button').forEach(function(b){
     b.classList.toggle('active', b.getAttribute('data-tab') === name);
   });
-  if(name === 'route') renderRoute();
+  if(name === 'route'){ drawInviteBanner(); renderRoute(); }
   if(name === 'customers') renderCustomers();
   if(name === 'notifications') renderNotifications();
   if(name === 'map') renderMap();
@@ -1117,6 +1156,8 @@ $('btn-cust-save').addEventListener('click', function(){
 function renderTeam(){
   var isOwner = me.role === 'owner';
   $('invite-card').classList.toggle('hidden', !isOwner);
+  drawInvitations();
+  drawMyTeams();
   var people = Object.keys(profilesMap).map(function(id){ return profilesMap[id]; });
   $('team-list').innerHTML = people.map(function(p){
     return '<div class="card"><h3>' + esc(p.name || p.email) + '</h3>' +
@@ -1128,7 +1169,7 @@ function renderTeam(){
       var inv = r.data || [];
       $('inv-pending').innerHTML = inv.length
         ? '<p class="muted" style="margin-top:12px">Waiting to join:</p>' + inv.map(function(i){
-            return '<div class="muted">• ' + esc(i.email) + ' (' + esc(i.role) + ')</div>';
+            return '<div class="muted">• ' + esc(i.email) + ' (' + esc(i.role) + ') — Pending</div>';
           }).join('')
         : '';
     });
@@ -1138,13 +1179,152 @@ $('btn-invite').addEventListener('click', function(){
   showErr('inv-err',''); showOk('inv-ok','');
   var email = $('inv-email').value.trim().toLowerCase();
   if(!email){ showErr('inv-err','Enter an email.'); return; }
-  sb.from('invites').insert({ business_id: me.business_id, email: email, role: 'tech' }).then(function(r){
+  sb.from('invites').insert({ business_id: me.business_id, email: email, role: 'tech' }).select().single().then(function(r){
     if(r.error){ showErr('inv-err', r.error.message); return; }
     $('inv-email').value = '';
-    showOk('inv-ok','Invite saved for ' + email + '. They create an account with that email and join automatically.');
+    showOk('inv-ok','Invite saved for ' + email + '. We email them an invitation; if they already have an account it also waits in their Team tab.');
+    if(r.data && r.data.id) notifyInviteEmail(r.data.id);
     renderTeam();
   });
 });
+// Fire-and-forget: ask the backend to email the invited person
+// (invite-email Edge Function, Phase 11). Ships with the Resend
+// package — until it is deployed this call fails silently and the
+// invite still works in-app exactly as before.
+function notifyInviteEmail(inviteId){
+  try {
+    var p = sb.functions.invoke('invite-email', { body: { invite_id: inviteId } });
+    if(p && p.catch) p.catch(function(){});
+  } catch(e){ /* ignore */ }
+}
+
+/* ---------------- invitations + team switching (Phase 11) ----------------
+   Invites addressed to MY email are visible even though I already
+   have a profile — before Phase 11 the bootstrap only looked at
+   invites for users with no profile at all, so an invite to a second
+   team was invisible and could never be accepted. */
+function loadMyInvites(){
+  myInvites = [];
+  if(!myEmail){ drawInvitations(); drawInviteBanner(); return Promise.resolve(); }
+  return sb.from('invites').select('*').eq('email', myEmail).order('created_at').then(function(r){
+    var rows = (r.data || []).filter(function(inv){
+      return !memberships.some(function(m){ return m.business_id === inv.business_id; });
+    });
+    if(!rows.length){ drawInvitations(); drawInviteBanner(); return; }
+    var ids = rows.map(function(inv){ return inv.business_id; });
+    return sb.from('businesses').select('id, name').in('id', ids).then(function(b){
+      var names = {};
+      (b.data || []).forEach(function(x){ names[x.id] = x.name; });
+      myInvites = rows.map(function(inv){ return { invite: inv, bizName: names[inv.business_id] || 'A team' }; });
+      drawInvitations();
+      drawInviteBanner();
+    });
+  });
+}
+function drawInvitations(){
+  var card = $('invitations-card'), list = $('invitations-list');
+  if(!card || !list) return;
+  card.classList.toggle('hidden', !myInvites.length);
+  list.innerHTML = myInvites.map(function(entry){
+    var inv = entry.invite;
+    return '<div class="stepitem"><span style="flex:1"><strong>' + esc(entry.bizName) + '</strong>' +
+      '<div class="muted">invited you to join as ' + esc(inv.role) + '</div></span>' +
+      '<button class="primary small" data-accept-inv="' + inv.id + '">Accept</button>' +
+      '<button class="ghost small" data-decline-inv="' + inv.id + '">Decline</button></div>';
+  }).join('');
+  Array.prototype.forEach.call(list.querySelectorAll('[data-accept-inv]'), function(btn){
+    btn.addEventListener('click', function(){
+      var id = btn.getAttribute('data-accept-inv');
+      var entry = myInvites.filter(function(x){ return x.invite.id === id; })[0];
+      if(entry) acceptInvite(entry);
+    });
+  });
+  Array.prototype.forEach.call(list.querySelectorAll('[data-decline-inv]'), function(btn){
+    btn.addEventListener('click', function(){
+      var id = btn.getAttribute('data-decline-inv');
+      var entry = myInvites.filter(function(x){ return x.invite.id === id; })[0];
+      if(entry) declineInvite(entry);
+    });
+  });
+}
+function drawInviteBanner(){
+  var banner = $('invite-banner');
+  if(banner) banner.classList.toggle('hidden', !myInvites.length);
+}
+function acceptInvite(entry){
+  var inv = entry.invite;
+  showErr('myinv-err',''); showOk('myinv-ok','');
+  // A new membership starts inactive — unless it is the user's only
+  // team — so joining never yanks the app out of the current team.
+  // The Your teams card below offers the switch.
+  var prof = { user_id: myUid, business_id: inv.business_id, role: inv.role, email: myEmail, name: me.name || (myEmail ? myEmail.split('@')[0] : ''), is_active: memberships.length === 0 };
+  sb.from('profiles').insert(prof).select().single().then(function(ins){
+    if(ins.error){ showErr('myinv-err', ins.error.message); return; }
+    memberships.push(ins.data);
+    // NOTE: a supabase-js builder only sends its request once
+    // .then() is attached — a bare .delete() chain never executes
+    // (that is why the pre-Phase 11 bootstrap left consumed invites
+    // behind). Always terminate the chain.
+    sb.from('invites').delete().eq('id', inv.id).then(function(){});
+    myInvites = myInvites.filter(function(x){ return x.invite.id !== inv.id; });
+    showOk('myinv-ok','You joined ' + entry.bizName + '. Use “Your teams” below to switch to it.');
+    drawInvitations();
+    drawInviteBanner();
+    drawMyTeams();
+  });
+}
+function declineInvite(entry){
+  var inv = entry.invite;
+  sb.from('invites').delete().eq('id', inv.id).then(function(){
+    myInvites = myInvites.filter(function(x){ return x.invite.id !== inv.id; });
+    drawInvitations();
+    drawInviteBanner();
+  });
+}
+function drawMyTeams(){
+  var list = $('my-teams-list');
+  if(!list) return;
+  var ids = memberships.map(function(m){ return m.business_id; });
+  if(!ids.length){ list.innerHTML = '<p class="muted">No teams yet.</p>'; return; }
+  sb.from('businesses').select('id, name').in('id', ids).then(function(b){
+    var names = {};
+    (b.data || []).forEach(function(x){ names[x.id] = x.name; });
+    list.innerHTML = memberships.map(function(m){
+      var active = me && m.id === me.id;
+      return '<div class="stepitem"><span style="flex:1"><strong>' + esc(names[m.business_id] || 'Team') + '</strong>' +
+        '<div class="muted">You are ' + (m.role === 'owner' ? 'the owner' : 'a technician') + '</div></span>' +
+        (active ? '<span class="chip">Active</span>'
+                : '<button class="ghost small" data-switch-team="' + m.id + '">Switch</button>') + '</div>';
+    }).join('') || '<p class="muted">No teams yet.</p>';
+    Array.prototype.forEach.call(list.querySelectorAll('[data-switch-team]'), function(btn){
+      btn.addEventListener('click', function(){
+        var target = memberships.filter(function(m){ return m.id === btn.getAttribute('data-switch-team'); })[0];
+        if(target) switchTeam(target);
+      });
+    });
+  });
+}
+function switchTeam(target){
+  if(!target || !me || target.id === me.id) return;
+  showErr('teams-err','');
+  // Clear the old flag first: a partial unique index allows only one
+  // active membership per user. Then set the new one and reload —
+  // the bootstrap rebuilds all app state for the new team.
+  sb.from('profiles').update({ is_active: false }).eq('id', me.id).then(function(r1){
+    if(r1.error){ showErr('teams-err', r1.error.message); return; }
+    sb.from('profiles').update({ is_active: true }).eq('id', target.id).then(function(r2){
+      if(r2.error){
+        // Best effort: restore the old flag so the account is never
+        // left with no active team.
+        sb.from('profiles').update({ is_active: true }).eq('id', me.id).then(function(){});
+        showErr('teams-err', r2.error.message);
+        return;
+      }
+      location.reload();
+    });
+  });
+}
+$('invite-banner').addEventListener('click', function(){ showTab('team'); });
 
 /* ---------------- settings: checklist steps ---------------- */
 var editSteps = null;
