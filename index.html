@@ -457,6 +457,17 @@
         <h3>Equipment</h3>
         <div id="cd-equipment"></div>
       </div>
+      <div class="card hidden" id="cd-mark-card">
+        <h3>Mark as serviced</h3>
+        <p class="muted">If a technician forgets to check out — or forgets to log the visit at all — mark this pool serviced for a day here. It counts exactly like a completed visit.</p>
+        <div class="err" id="cd-mark-err"></div>
+        <div class="ok" id="cd-mark-ok"></div>
+        <label>Day</label>
+        <div class="stepitem">
+          <input id="cd-mark-date" type="date">
+          <button class="ghost small" id="btn-cd-mark">Mark serviced</button>
+        </div>
+      </div>
       <div class="card">
         <h3>Visit history</h3>
         <div id="cd-history"></div>

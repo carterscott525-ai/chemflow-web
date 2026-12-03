@@ -2046,6 +2046,7 @@ function openCustomerDetail(c){
   renderDetailHistory();
   renderDetailDashboard(c);
   renderDetailDevices(c);
+  renderDetailMarkServiced(c);
   renderDetailLive(c);
   window.scrollTo(0, 0);
 }
@@ -2112,6 +2113,133 @@ function renderDetailHistory(){
     });
   });
 }
+
+/* ---------------- Phase 13: employer marks a pool serviced ---------------- */
+// In case a technician forgets: the owner can mark any pool as
+// serviced for any selected day, right from the customer detail.
+//   - A visit the tech left open that day (checked in, never
+//     checked out) is FINISHED in place.
+//   - A day with no visit gets one inserted, credited to the
+//     customer's assigned tech (or the owner when unassigned),
+//     stamped "Marked completed by employer" in its notes.
+// Either way the day then counts as a completed visit everywhere
+// the Phase 10 rule looks (finished_at set, bucketed by the local
+// date of started_at). Owner-only: the card never renders for
+// techs, markServiced() re-checks the role, and Phase 13's
+// vis_insert_owner policy is what lets the insert credit a tech
+// (vis_update already allows the owner, so finishing needs none).
+var markServicedBusy = false;
+// Pure decision (exercised in Node): rows = this customer's visits
+// whose started_at falls on the selected local date.
+function markServicedPlan(rows){
+  var open = null, done = false;
+  (rows || []).forEach(function(v){
+    if(v.finished_at) done = true;
+    else if(!open) open = v;
+  });
+  if(open) return { action: 'finish', visitId: open.id, startedAt: open.started_at };
+  if(done) return { action: 'already' };
+  return { action: 'insert' };
+}
+// When a forgotten open visit gets finished: today closes at the
+// current time; a past day closes an hour after it started (the
+// completed-visit bucket only reads started_at's date either way).
+function markServicedFinishTime(startedIso, isToday, now){
+  var started = new Date(startedIso);
+  var fin = isToday ? new Date(now) : new Date(started.getTime() + 3600000);
+  if(fin < started) fin = new Date(started.getTime() + 3600000);
+  return fin;
+}
+// Insert times for a back-filled visit: today starts now; any
+// other day starts at local noon. It finishes an hour later.
+function markServicedTimes(key, now){
+  var startedAt;
+  if(key === dateKeyOf(now)) startedAt = new Date(now);
+  else {
+    var p = key.split('-');
+    startedAt = new Date(+p[0], +p[1] - 1, +p[2], 12, 0, 0, 0);
+  }
+  return { startedAt: startedAt, finishedAt: new Date(startedAt.getTime() + 3600000) };
+}
+function renderDetailMarkServiced(c){
+  var isOwner = !!(me && me.role === 'owner');
+  $('cd-mark-card').classList.toggle('hidden', !isOwner);
+  if(!isOwner || !c) return;
+  showErr('cd-mark-err',''); showOk('cd-mark-ok','');
+  $('cd-mark-date').value = dateKey();
+}
+function markServiced(){
+  var c = detailCustomer;
+  if(!c || !me || me.role !== 'owner' || markServicedBusy) return Promise.resolve();
+  var key = ($('cd-mark-date').value || '').trim();
+  showErr('cd-mark-err',''); showOk('cd-mark-ok','');
+  if(!key){ showErr('cd-mark-err','Pick a day first.'); return Promise.resolve(); }
+  var p = key.split('-');
+  var dayStart = new Date(+p[0], +p[1] - 1, +p[2], 0, 0, 0, 0);
+  var dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
+  var isToday = key === dateKey();
+  markServicedBusy = true;
+  var finish = function(msg){
+    markServicedBusy = false;
+    // Drop the stored completed-keys snapshot (Routes search);
+    // Customers / Notifications re-query visits on their own
+    // renders, so their chips pick the new visit up there.
+    routeCompletedKeys = {};
+    showOk('cd-mark-ok', msg);
+    renderDetailHistory();
+  };
+  var fail = function(err){
+    markServicedBusy = false;
+    showErr('cd-mark-err', (err && err.message) || 'Could not mark serviced — try again.');
+  };
+  return sb.from('visits').select('id, started_at, finished_at')
+    .eq('customer_id', c.id)
+    .gte('started_at', dayStart.toISOString()).lt('started_at', dayEnd.toISOString())
+    .then(function(r){
+      if(r.error) throw r.error;
+      var plan = markServicedPlan(r.data || []);
+      if(plan.action === 'already'){
+        markServicedBusy = false;
+        showOk('cd-mark-ok','Already marked serviced that day.');
+        return;
+      }
+      if(plan.action === 'finish'){
+        var started = new Date(plan.startedAt);
+        var fin = markServicedFinishTime(plan.startedAt, isToday, new Date());
+        var patch = {
+          finished_at: fin.toISOString(),
+          duration_sec: Math.max(0, Math.round((fin - started) / 1000))
+        };
+        return sb.from('visits').update(patch).eq('id', plan.visitId).then(function(u){
+          if(u.error) throw u.error;
+          finish('Marked serviced — the open visit from that day was finished.');
+        });
+      }
+      // Insert: same payload shape as doCheckin's own insert,
+      // plus finished_at / duration (what its checkout would set)
+      // and the employer note in the visits notes column.
+      var times = markServicedTimes(key, new Date());
+      var visit = {
+        id: newUuid(),
+        business_id: me.business_id,
+        customer_id: c.id,
+        body_id: c._bodyId || null,
+        tech_id: c.technician_id || me.id,
+        started_at: times.startedAt.toISOString(),
+        finished_at: times.finishedAt.toISOString(),
+        duration_sec: 3600,
+        label: 'Web Check-In',
+        checkin_lat: null,
+        checkin_lng: null,
+        notes: 'Marked completed by employer'
+      };
+      return sb.from('visits').insert(visit).then(function(u){
+        if(u.error) throw u.error;
+        finish('Marked serviced for ' + times.startedAt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + '.');
+      });
+    }).catch(fail);
+}
+$('btn-cd-mark').addEventListener('click', function(){ markServiced(); });
 
 /* ---------------- Phase 3: dashboard sharing, live data, pairing ---------------- */
 var detailDevices = { probe: null, dispenser: null };
