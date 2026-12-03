@@ -28,9 +28,6 @@ var coverageCandidates = [];  // Phase 7: coverage_candidates rows for those req
 var covCustomers = {};        // Phase 7: id -> customer (names for the Coverage view)
 var covFormCustomer = null;   // Phase 7: customer the coverage form is open for
 var routeTechId = null;       // Phase 12: membership id whose route is being viewed
-var routeTodayCustomers = []; // Phase 12: final stops on the viewed route today
-var routeCustomersAll = [];   // Phase 12: active customers available to search/add
-var routeCompletedKeys = {};  // Phase 12: customer id -> completed-visit date keys
 var routeOverridesByCustomer = {}; // Phase 12: customer id -> today's override row
 
 function $(id){ return document.getElementById(id); }
@@ -548,7 +545,6 @@ function renderRoute(){
   renderDirectory(); // Phase 14: the directory lives in this view now
   var bounds = dayBoundsISO();
   renderRoutePicker();
-  loadRouteSearchData();
   // The base query loads every scheduled stop in the business (RLS
   // lets members read them): coverage and overrides can move any of
   // them onto the viewed route, so filtering by tech here would
@@ -623,14 +619,13 @@ function renderRouteFromCache(note){
   renderRouteMap(payload);
 }
 function drawRoute(payload, note){
-  routeTodayCustomers = (payload.customers || []).slice();
   var viewedTech = payload.routeTechId || routeTechId || (me ? me.id : null);
   var canEditRoute = !!me && (me.role === 'owner' || viewedTech === me.id);
   var pend = pendingSet();
   var html = '';
   if(note) html += '<div class="card"><p class="muted">' + esc(note) + '</p></div>';
   if(!payload.customers.length){
-    html += '<div class="card"><p class="muted">No stops on this route today. Use Add a stop above to put one on it.</p></div>';
+    html += '<div class="card"><p class="muted">No stops on this route today.</p></div>';
   }
   var localOpen = localOpenMap();
   payload.customers.forEach(function(c){
@@ -685,8 +680,8 @@ function drawRoute(payload, note){
         '</select><button class="ghost" data-route-act="remove" data-cust="' + c.id + '">Remove today</button></div>';
     }
     html += '<div class="card stopcard" data-cust="' + c.id + '">' +
-      '<h3>' + statusDot + esc(c.name) + '</h3>' +
-      '<div class="muted">' + esc(c.address || '') + '</div>' +
+      '<h3 data-open-cust="' + c.id + '">' + statusDot + esc(c.name) + '</h3>' +
+      '<div class="muted" data-open-cust="' + c.id + '">' + esc(c.address || '') + '</div>' +
       '<div class="muted">Tech: ' + esc(techName) + '</div>' +
       chip + statusChip + covTag + action + controls +
       '</div>';
@@ -697,6 +692,18 @@ function drawRoute(payload, note){
       var id = el.getAttribute('data-cust');
       var cust = payload.customers.filter(function(c){ return c.id === id; })[0];
       if(cust) openCheckin(cust, payload);
+    });
+  });
+  // Phase 15: tapping a stop's name/address area opens the customer
+  // detail (the rest of the card still opens check-in, and the row's
+  // buttons/select stop propagation themselves, so this handler is
+  // scoped to the name/address elements inside the route list only).
+  Array.prototype.forEach.call($('route-list').querySelectorAll('[data-open-cust]'), function(el){
+    el.addEventListener('click', function(ev){
+      ev.stopPropagation();
+      var id = el.getAttribute('data-open-cust');
+      var cust = payload.customers.filter(function(c){ return c.id === id; })[0];
+      if(cust) openCustomerDetail(cust);
     });
   });
   Array.prototype.forEach.call(document.querySelectorAll('[data-act]'), function(btn){
@@ -744,7 +751,6 @@ function drawRoute(payload, note){
       if(cust && window.confirm('Remove ' + cust.name + ' from today\'s route?')) removeRouteStop(cust);
     });
   });
-  renderRouteSearch();
 }
 // Phase 12 override writes. An existing row is updated in place —
 // only technician_id changes, so created_by keeps naming the
@@ -786,8 +792,8 @@ function removeRouteStop(cust){
   return saveRouteOverride(cust, null);
 }
 // Completed-visit date keys per customer (the Phase 10 rule's input:
-// a visit counts when finished_at is set). Shared by the Routes
-// search, the Phase 14 directory, and route/map status.
+// a visit counts when finished_at is set). Shared by the Phase 14
+// directory and route/map status.
 function loadCompletedVisitKeys(){
   var start = new Date(); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - 6);
   return sb.from('visits').select('customer_id, started_at, finished_at')
@@ -802,56 +808,6 @@ function loadCompletedVisitKeys(){
       return map;
     }, function(){ return {}; });
 }
-function loadRouteSearchData(){
-  var base = routeCustomersAll.length ? Promise.resolve(routeCustomersAll) : loadCustomersCache();
-  return base.then(function(list){
-    routeCustomersAll = list || [];
-    return loadCompletedVisitKeys().then(function(map){
-      routeCompletedKeys = map;
-      renderRouteSearch();
-    });
-  });
-}
-function renderRouteSearch(){
-  var box = $('route-search-results'), input = $('route-search');
-  if(!box || !input || !me) return;
-  var q = (input.value || '').trim().toLowerCase();
-  if(!q){
-    box.innerHTML = '<p class="muted">Search by name or address to add an extra stop for today.</p>';
-    return;
-  }
-  var onRoute = {};
-  routeTodayCustomers.forEach(function(c){ onRoute[c.id] = true; });
-  var matches = routeCustomersAll.filter(function(c){
-    return c.active !== false && !onRoute[c.id] &&
-      ((c.name || '').toLowerCase().indexOf(q) >= 0 || (c.address || '').toLowerCase().indexOf(q) >= 0);
-  }).slice(0, 12);
-  if(!matches.length){
-    box.innerHTML = '<p class="muted">No matching customers outside this route.</p>';
-    return;
-  }
-  box.innerHTML = matches.map(function(c){
-    var it = serviceItemFor(c, routeCompletedKeys[c.id] || [], new Date());
-    return '<div class="stepitem"><span style="flex:1"><strong>' + esc(c.name) + '</strong>' +
-      (it ? ' <span class="chip warn">' + esc(it.chip) + '</span>' : '') +
-      '<div class="muted">' + esc(c.address || '') + '</div>' +
-      '<div class="muted">Service day: ' + esc(c.service_day || 'Not set') + '</div></span>' +
-      '<button class="ghost small" data-route-add="' + c.id + '">Add</button></div>';
-  }).join('');
-  Array.prototype.forEach.call(box.querySelectorAll('[data-route-add]'), function(btn){
-    btn.addEventListener('click', function(){
-      var cust = routeCustomersAll.filter(function(c){ return c.id === btn.getAttribute('data-route-add'); })[0];
-      if(!cust) return;
-      btn.disabled = true; btn.textContent = 'Adding…';
-      saveRouteOverride(cust, routeTechId || me.id);
-    });
-  });
-}
-$('route-search').addEventListener('input', function(){
-  if(routeCustomersAll.length) renderRouteSearch();
-  else loadRouteSearchData();
-});
-
 /* ---------------- check-in (one tap; everything else optional) ---------------- */
 function doCheckin(customer){
   var startedAt = new Date();
@@ -1374,7 +1330,7 @@ function drawDirectoryList(){
     return '<div class="card stopcard" data-dir-cust="' + c.id + '">' +
       '<h3><span class="statusdot" style="background:' + STATUS_HEX[r.st.color] + '"></span>' + esc(c.name) + '</h3>' +
       '<div class="muted">' + esc(c.address || '') + '</div>' +
-      '<div class="muted">' + esc(c.service_day || 'No service day') + ' · ' + esc(techName) + '</div>' +
+      '<div class="muted">Ideal day: ' + esc(c.service_day || 'Not set') + ' · ' + esc(techName) + '</div>' +
       '<span class="chip' + chipCls + '">' + esc(r.st.label) + '</span>' +
       '</div>';
   }).join('');
@@ -2284,10 +2240,9 @@ function markServiced(){
   markServicedBusy = true;
   var finish = function(msg){
     markServicedBusy = false;
-    // Drop the stored completed-keys snapshot (Routes search);
-    // Customers / Notifications re-query visits on their own
-    // renders, so their chips pick the new visit up there.
-    routeCompletedKeys = {};
+    // No completed-keys snapshot to drop: the directory, the
+    // Notifications feed, and route/map status all re-query visits
+    // on their own renders, so their chips pick the new visit up.
     showOk('cd-mark-ok', msg);
     renderDetailHistory();
   };
@@ -3551,11 +3506,15 @@ $('btn-cov-save').addEventListener('click', function(){
 // (Sheets/Apps Script) and reach only the public customer
 // dashboard, so a paired probe's stale/offline state is not
 // visible here and is NOT a pin signal.
-// Phase 12: the map renders only the viewed route's stops for today
-// (see renderRouteMap). Location from "My location" / the live dot
-// is used on this device only — never sent to the server, never
-// stored.
-var mapState = { map: null, layer: null, myDot: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0 };
+// Phase 15: the map pins EVERY customer in the directory (the same
+// visibility rule as renderDirectory — owner: all active customers;
+// tech: assigned only), unioned with today's viewed-route stops so a
+// stop is never missing; pins stay colored by customerStatus, and a
+// pinned customer who is on today's viewed route is flagged in the
+// popup with their stop number (see renderRouteMap). Location from
+// "My location" / the live dot is used on this device only — never
+// sent to the server, never stored.
+var mapState = { map: null, layer: null, myDot: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0, pinGen: 0, routeOrder: {} };
 
 function mapPriority(c, last){
   if(!last) return { color: 'grey', reason: 'No visits yet' };
@@ -3615,10 +3574,13 @@ function initMap(){
   setTimeout(function(){ if(mapState.map) mapState.map.invalidateSize(); }, 50);
 }
 
-// Phase 12: the map lives in the Routes view and shows TODAY'S
-// STOPS ONLY — exactly the customers in the viewed route's final
-// list (payload.customers), with the same last-visit data the route
-// cards use. The standalone all-customers Map tab is gone.
+// Phase 15: the map lives in the Routes view and pins every
+// directory-visible customer (not just today's stops). The viewed
+// route's stop order is captured into mapState.routeOrder so a pin
+// for a customer on today's route can say "Stop #N today" in its
+// popup. Pin data loads async (the full customer list is wider than
+// the route payload), so a pinGen guard keeps a slow load from
+// overwriting a newer render.
 function renderRouteMap(payload){
   var status = $('map-status');
   if(!status) return;
@@ -3628,16 +3590,80 @@ function renderRouteMap(payload){
   }
   initMap();
   startMapWatch();
-  var customers = (payload && payload.customers) || [];
-  drawMapPins(customers, (payload && payload.lastByCust) || {}, (payload && payload.completedKeys) || {});
-  status.textContent = customers.length ? '' : 'No stops on this route today.';
+  var routeOrder = {};
+  ((payload && payload.customers) || []).forEach(function(c, i){ routeOrder[c.id] = i + 1; });
+  mapState.routeOrder = routeOrder;
+  var pinGen = ++mapState.pinGen;
+  loadMapPinData(payload).then(function(data){
+    if(pinGen !== mapState.pinGen) return; // superseded by a newer render
+    drawMapPins(data.customers, data.lastByCust, data.completedKeys, routeOrder);
+    status.textContent = data.customers.length ? '' : 'No customers to show on the map yet.';
+  });
 }
 
-function drawMapPins(customers, lastByCust, completedKeys){
+// The map's pin set: every directory-visible customer (loadCustomers-
+// Cache + canUseDashboard — the same rule renderDirectory uses),
+// unioned with today's viewed-route stops (a coverage stop can sit
+// on a tech's route without being assigned to them, and it must
+// still pin). Last-visit data and completed-visit keys are loaded
+// for the whole set; the route payload's copies backstop any query
+// failure (e.g. offline, where the payload came from the cache).
+function loadMapPinData(payload){
+  var routeCustomers = (payload && payload.customers) || [];
+  var baseLast = (payload && payload.lastByCust) || {};
+  var baseKeys = (payload && payload.completedKeys) || {};
+  return loadCustomersCache().then(function(list){ return list || []; }, function(){ return customersCache || []; })
+    .then(function(list){
+      var byId = {};
+      var customers = [];
+      (list || []).forEach(function(c){
+        if(c && canUseDashboard(c) && !byId[c.id]){ byId[c.id] = true; customers.push(c); }
+      });
+      routeCustomers.forEach(function(c){
+        if(c && !byId[c.id]){ byId[c.id] = true; customers.push(c); }
+      });
+      var ids = customers.map(function(c){ return c.id; });
+      var lastP = ids.length
+        ? sb.from('visits').select('customer_id, ph, orp, tds, temp, started_at').eq('business_id', me.business_id)
+            .in('customer_id', ids).order('started_at', { ascending: false })
+            .then(function(v){
+              var m = {};
+              (v.data || []).forEach(function(x){ if(!m[x.customer_id]) m[x.customer_id] = x; });
+              return m;
+            }, function(){ return {}; })
+        : Promise.resolve({});
+      return Promise.all([lastP, loadCompletedVisitKeys()]).then(function(res){
+        var lastByCust = {};
+        var keys = {};
+        customers.forEach(function(c){
+          lastByCust[c.id] = res[0][c.id] || baseLast[c.id] || null;
+          keys[c.id] = (res[1] && res[1][c.id]) || baseKeys[c.id] || [];
+        });
+        return { customers: customers, lastByCust: lastByCust, completedKeys: keys };
+      });
+    });
+}
+
+// Pure pin-entry builder (exercised in Node): one entry per customer,
+// colored by the unified customerStatus, carrying the chemistry
+// verdict for the popup and the customer's stop number on today's
+// viewed route (null when they are not on it).
+function buildMapPinEntries(customers, lastByCust, completedKeys, routeOrder, now){
+  return (customers || []).map(function(c){
+    var last = (lastByCust || {})[c.id] || null;
+    return {
+      customer: c, last: last, prio: mapPriority(c, last),
+      status: customerStatus(c, (completedKeys || {})[c.id] || [], now || new Date()),
+      stopNo: (routeOrder || {})[c.id] || null
+    };
+  });
+}
+
+function drawMapPins(customers, lastByCust, completedKeys, routeOrder){
   mapState.gen++;
-  mapState.entries = customers.map(function(c){
-    var last = lastByCust[c.id] || null;
-    return { customer: c, last: last, prio: mapPriority(c, last), status: customerStatus(c, (completedKeys || {})[c.id] || [], new Date()), gen: mapState.gen, placed: false, unplaced: null };
+  mapState.entries = buildMapPinEntries(customers, lastByCust, completedKeys, routeOrder).map(function(e){
+    e.gen = mapState.gen; e.placed = false; e.unplaced = null;
+    return e;
   });
   mapState.pending = [];
   mapState.fitted = false;
@@ -3656,6 +3682,25 @@ function drawMapPins(customers, lastByCust, completedKeys){
   processGeoQueue();
 }
 
+// Pure popup content (exercised in Node): name, address, the unified
+// status label, the ideal service day, the stop number when the
+// customer is on today's viewed route, the chemistry verdict, the
+// last test line, and the Open customer button (wired in placePin).
+function pinPopupHtml(e){
+  var lastLine = e.last
+    ? '<div class="muted">Last test ' + new Date(e.last.started_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) +
+      (e.last.ph != null ? ' · pH ' + esc(e.last.ph) : '') +
+      (e.last.orp != null ? ' · ORP ' + esc(e.last.orp) : '') + '</div>'
+    : '';
+  return '<strong>' + esc(e.customer.name) + '</strong>' +
+    '<div class="muted">' + esc(e.customer.address || '') + '</div>' +
+    '<div>' + esc(e.status.label) + '</div>' +
+    '<div class="muted">Ideal day: ' + esc(e.customer.service_day || 'Not set') + '</div>' +
+    (e.stopNo ? '<div>Stop #' + e.stopNo + ' today</div>' : '') +
+    '<div>' + esc(e.prio.reason) + '</div>' + lastLine +
+    '<div class="rowbtns"><button class="ghost small" type="button">Open customer</button></div>';
+}
+
 function placePin(e, lat, lng){
   e.placed = true;
   var icon = L.divIcon({
@@ -3665,16 +3710,7 @@ function placePin(e, lat, lng){
   });
   var marker = L.marker([lat, lng], { icon: icon }).addTo(mapState.layer);
   var node = document.createElement('div');
-  var lastLine = e.last
-    ? '<div class="muted">Last test ' + new Date(e.last.started_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) +
-      (e.last.ph != null ? ' · pH ' + esc(e.last.ph) : '') +
-      (e.last.orp != null ? ' · ORP ' + esc(e.last.orp) : '') + '</div>'
-    : '';
-  node.innerHTML = '<strong>' + esc(e.customer.name) + '</strong>' +
-    '<div class="muted">' + esc(e.customer.address || '') + '</div>' +
-    '<div>' + esc(e.status.label) + '</div>' +
-    '<div>' + esc(e.prio.reason) + '</div>' + lastLine +
-    '<div class="rowbtns"><button class="ghost small" type="button">Open customer</button></div>';
+  node.innerHTML = pinPopupHtml(e);
   node.querySelector('button').addEventListener('click', function(){
     if(mapState.map) mapState.map.closePopup();
     openCustomerDetail(e.customer);
