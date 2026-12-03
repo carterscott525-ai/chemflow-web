@@ -27,6 +27,11 @@ var coverageRequests = [];    // Phase 7: coverage_requests rows for my business
 var coverageCandidates = [];  // Phase 7: coverage_candidates rows for those requests
 var covCustomers = {};        // Phase 7: id -> customer (names for the Coverage view)
 var covFormCustomer = null;   // Phase 7: customer the coverage form is open for
+var routeTechId = null;       // Phase 12: membership id whose route is being viewed
+var routeTodayCustomers = []; // Phase 12: final stops on the viewed route today
+var routeCustomersAll = [];   // Phase 12: active customers available to search/add
+var routeCompletedKeys = {};  // Phase 12: customer id -> completed-visit date keys
+var routeOverridesByCustomer = {}; // Phase 12: customer id -> today's override row
 
 function $(id){ return document.getElementById(id); }
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
@@ -390,9 +395,9 @@ function loadTemplate(){
 function showTab(name){
   // Settings are owner-only (Carter, 2026-11-28) — a tech never lands here.
   if(name === 'settings' && me && me.role !== 'owner') name = 'route';
-  // The live location watch runs only while the Map view is open.
-  if(name !== 'map') stopMapWatch();
-  ['route','customers','notifications','map','office','coverage','team','settings'].forEach(function(t){
+  // The live location watch runs only while the Routes view is open.
+  if(name !== 'route') stopMapWatch();
+  ['route','customers','notifications','office','coverage','team','settings'].forEach(function(t){
     $('tab-' + t).classList.toggle('hidden', t !== name);
   });
   $('tab-checkin').classList.add('hidden');
@@ -403,7 +408,6 @@ function showTab(name){
   if(name === 'route'){ drawInviteBanner(); renderRoute(); }
   if(name === 'customers') renderCustomers();
   if(name === 'notifications') renderNotifications();
-  if(name === 'map') renderMap();
   if(name === 'office') renderOffice();
   if(name === 'coverage') renderCoverage();
   if(name === 'team') renderTeam();
@@ -413,66 +417,164 @@ document.querySelectorAll('nav.tabs button').forEach(function(b){
   b.addEventListener('click', function(){ showTab(b.getAttribute('data-tab')); });
 });
 
-/* ---------------- route ---------------- */
-function renderRoute(){
-  var day = todayName();
-  $('route-title').textContent = "Today's Stops · " + day;
-  var bounds = dayBoundsISO();
-  var q = sb.from('customers').select('*')
-    .eq('business_id', me.business_id).eq('service_day', day).eq('active', true)
-    .order('name');
-  if(me.role === 'tech') q = q.eq('technician_id', me.id);
-  q.then(function(r){
-    if(r.error){ renderRouteFromCache('Could not load stops (offline?). Showing the last saved list.'); return; }
-    var customers = r.data || [];
-    // Phase 7: approved coverage for TODAY moves stops between routes
-    // before anything else reads the list.
-    applyCoverageToRoute(customers).then(function(finalCustomers){
-      finishRenderRoute(finalCustomers, bounds);
-    });
+/* ---------------- routes (Phase 12: stops + map, per-tech) ----------------
+   Merge precedence for TODAY's route, in order:
+     1. Scheduled stops: customers whose service_day is today, assigned
+        to customers.technician_id.
+     2. Phase 7 coverage: an approved request for today reassigns the
+        stop to the accepting tech (applyCoverageAssignments).
+     3. Phase 12 route_overrides for today, applied LAST: a row
+        reassigns the customer to its technician_id, or removes the
+        stop from every route when technician_id is null. An override
+        for a customer not scheduled today is an added stop.
+   The signed-in tech always views their own route; an owner picks
+   any team member (the picker defaults to the first tech with stops
+   today, else the owner). */
+function routeRoster(){
+  var people = Object.keys(profilesMap).map(function(id){ return profilesMap[id]; });
+  return people.sort(function(a, b){
+    if(a.role !== b.role) return a.role === 'tech' ? -1 : 1;
+    return profName(a.id).localeCompare(profName(b.id));
   });
 }
-// Phase 7 route override. The route view renders TODAY only (the
-// customers query above is filtered to today's weekday), so approved
-// coverage applies exactly when its service_date is today: the stop
-// leaves the requester's route and joins the covering tech's route
-// (fetched separately for techs, whose base query only returns their
-// own assigned customers). Owners see every customer either way, so
-// for them the stop is just tagged. Any failure leaves the plain
-// route untouched.
+function pickDefaultRouteTech(counts){
+  if(!me) return null;
+  if(me.role === 'tech') return me.id;
+  var techs = routeRoster().filter(function(p){ return p.role === 'tech'; });
+  for(var i = 0; i < techs.length; i++){
+    if(counts && counts[techs[i].id]) return techs[i].id;
+  }
+  return me.id;
+}
+function renderRoutePicker(counts){
+  var card = $('route-tech-card'), sel = $('route-tech-select');
+  if(!card || !sel || !me) return;
+  card.classList.toggle('hidden', me.role !== 'owner');
+  var roster = routeRoster();
+  if(!roster.length) roster = [me];
+  sel.innerHTML = roster.map(function(p){
+    var suffix = counts && counts[p.id] != null ? ' · ' + counts[p.id] + (counts[p.id] === 1 ? ' stop' : ' stops') : '';
+    return '<option value="' + p.id + '">' + esc(profName(p.id)) + ' (' + esc(p.role) + ')' + esc(suffix) + '</option>';
+  }).join('');
+  sel.value = routeTechId && profilesMap[routeTechId] ? routeTechId : (me.role === 'tech' ? me.id : me.id);
+  sel.onchange = function(){ routeTechId = sel.value; renderRoute(); };
+}
+// Pure coverage step (exercised in Node): approved requests point a
+// stop at the accepting tech via _routeTechId; everything downstream
+// (overrides, the per-tech filter) reads that, never the raw
+// customers.technician_id alone.
+function applyCoverageAssignments(customers, reqs){
+  var byId = {};
+  (customers || []).forEach(function(c){ byId[c.id] = c; });
+  (reqs || []).forEach(function(req){
+    if(!req || !req.accepted_by) return;
+    var cust = byId[req.customer_id];
+    if(!cust) return;
+    cust._routeTechId = req.accepted_by;
+    cust._coveringFor = req.accepted_by !== req.requester_id ? profName(req.requester_id) : null;
+  });
+  return customers;
+}
 function applyCoverageToRoute(customers){
   return sb.from('coverage_requests').select('*')
     .eq('business_id', me.business_id).eq('status', 'approved').eq('service_date', dateKey())
     .then(function(cr){
       var reqs = cr.data || [];
       if(!reqs.length) return customers;
-      var byId = {};
-      customers.forEach(function(c){ byId[c.id] = c; });
-      var extra = [];
-      reqs.forEach(function(req){
-        var cust = byId[req.customer_id];
-        if(me.role === 'tech' && req.requester_id === me.id && req.accepted_by !== me.id){
-          // My stop, covered by someone else today: not on my route.
-          if(cust){
-            customers = customers.filter(function(c){ return c.id !== req.customer_id; });
-            delete byId[req.customer_id];
-          }
-        } else if(req.accepted_by === me.id){
-          if(cust) cust._coveringFor = profName(req.requester_id);
-          else extra.push(req);
-        } else if(cust){
-          cust._coveredByName = profName(req.accepted_by);
-        }
-      });
-      if(!extra.length) return customers;
-      var fetches = extra.map(function(req){
+      var have = {};
+      customers.forEach(function(c){ have[c.id] = true; });
+      var missing = reqs.filter(function(req){ return req.accepted_by && !have[req.customer_id]; });
+      if(!missing.length) return applyCoverageAssignments(customers, reqs);
+      var fetches = missing.map(function(req){
         return sb.from('customers').select('*').eq('id', req.customer_id).single().then(function(r2){
-          if(r2.data){ r2.data._coveringFor = profName(req.requester_id); customers.push(r2.data); }
+          if(r2.data) customers.push(r2.data);
         });
       });
-      return Promise.all(fetches).then(function(){ return customers; });
+      return Promise.all(fetches).then(function(){ return applyCoverageAssignments(customers, reqs); });
     })
     .catch(function(){ return customers; });
+}
+// Pure final merge (exercised in Node): coverage-adjusted customers +
+// today's overrides -> one tech's route. Added stops are full customer
+// rows (every field check-in needs rides along; finishRenderRoute
+// adds _bodyId exactly as it does for scheduled stops).
+function buildRouteForTech(customers, overrides, techId, dayName){
+  var byCust = {};
+  (overrides || []).forEach(function(o){ byCust[o.customer_id] = o; });
+  var out = [];
+  (customers || []).forEach(function(c){
+    var x = Object.assign({}, c);
+    var scheduled = x.service_day === dayName;
+    var baseTech = x._routeTechId || x.technician_id || null;
+    var o = byCust[x.id] || null;
+    x._scheduledToday = scheduled;
+    x._routeOverride = o;
+    x._effectiveTechId = baseTech;
+    x._addedToday = false;
+    x._movedToday = false;
+    x._removedToday = false;
+    if(o){
+      x._effectiveTechId = o.technician_id || null;
+      x._removedToday = !o.technician_id;
+      x._addedToday = !scheduled && !!o.technician_id;
+      x._movedToday = scheduled && !!o.technician_id && o.technician_id !== baseTech;
+    }
+    if(x._effectiveTechId === techId) out.push(x);
+  });
+  return out.sort(function(a, b){ return String(a.name || '').localeCompare(String(b.name || '')); });
+}
+function loadRouteOverrides(customers){
+  return sb.from('route_overrides').select('*')
+    .eq('business_id', me.business_id).eq('service_date', dateKey())
+    .then(function(r){
+      if(r.error) return [];
+      var overrides = r.data || [];
+      routeOverridesByCustomer = {};
+      overrides.forEach(function(o){ routeOverridesByCustomer[o.customer_id] = o; });
+      var have = {};
+      customers.forEach(function(c){ have[c.id] = true; });
+      var missing = overrides.filter(function(o){ return o.technician_id && !have[o.customer_id]; });
+      if(!missing.length) return overrides;
+      var fetches = missing.map(function(o){
+        return sb.from('customers').select('*').eq('id', o.customer_id).single().then(function(r2){
+          if(r2.data) customers.push(r2.data);
+        });
+      });
+      return Promise.all(fetches).then(function(){ return overrides; });
+    })
+    .catch(function(){ routeOverridesByCustomer = {}; return []; });
+}
+function renderRoute(){
+  var day = todayName();
+  $('route-title').textContent = 'Routes · ' + day;
+  var bounds = dayBoundsISO();
+  renderRoutePicker();
+  loadRouteSearchData();
+  // The base query loads every scheduled stop in the business (RLS
+  // lets members read them): coverage and overrides can move any of
+  // them onto the viewed route, so filtering by tech here would
+  // strand moved stops. The per-tech filter happens in the merge.
+  sb.from('customers').select('*')
+    .eq('business_id', me.business_id).eq('service_day', day).eq('active', true)
+    .order('name')
+    .then(function(r){
+      if(r.error){ renderRouteFromCache('Could not load stops (offline?). Showing the last saved list.'); return; }
+      var customers = r.data || [];
+      customers.forEach(function(c){ c._routeTechId = c.technician_id || null; });
+      applyCoverageToRoute(customers).then(function(covered){
+        loadRouteOverrides(covered).then(function(overrides){
+          var counts = {};
+          routeRoster().forEach(function(p){
+            counts[p.id] = buildRouteForTech(covered, overrides, p.id, day).length;
+          });
+          if(me.role === 'tech') routeTechId = me.id;
+          else if(!routeTechId || !profilesMap[routeTechId]) routeTechId = pickDefaultRouteTech(counts);
+          renderRoutePicker(counts);
+          var finalCustomers = buildRouteForTech(covered, overrides, routeTechId, day);
+          finishRenderRoute(finalCustomers, bounds);
+        });
+      });
+    });
 }
 function finishRenderRoute(customers, bounds){
     var ids = customers.map(function(c){ return c.id; });
@@ -491,7 +593,7 @@ function finishRenderRoute(customers, bounds){
           .in('customer_id', ids)
         .then(function(v){ return v.data || []; })
       : Promise.resolve([]);
-    Promise.all([visitedP, lastP, bodyP]).then(function(res){
+    return Promise.all([visitedP, lastP, bodyP]).then(function(res){
       var bodyByCust = {};
       res[2].forEach(function(b){ if(!bodyByCust[b.customer_id]) bodyByCust[b.customer_id] = b.id; });
       customers.forEach(function(c){ c._bodyId = bodyByCust[c.id] || null; });
@@ -503,9 +605,10 @@ function finishRenderRoute(customers, bounds){
       });
       var lastByCust = {};
       res[1].forEach(function(v){ if(!lastByCust[v.customer_id]) lastByCust[v.customer_id] = v; });
-      var payload = { customers: customers, visitedIds: visitedIds, openVisits: openVisits, lastByCust: lastByCust, profilesMap: profilesMap, templateSteps: template ? template.steps : DEFAULT_STEPS, savedAt: Date.now() };
+      var payload = { customers: customers, visitedIds: visitedIds, openVisits: openVisits, lastByCust: lastByCust, profilesMap: profilesMap, templateSteps: template ? template.steps : DEFAULT_STEPS, savedAt: Date.now(), routeTechId: routeTechId };
       try { localStorage.setItem('cf_route_' + dateKey(), JSON.stringify(payload)); } catch(e){}
       drawRoute(payload);
+      renderRouteMap(payload);
       renderRouteJobs();
     });
 }
@@ -517,13 +620,17 @@ function renderRouteFromCache(note){
   var payload = JSON.parse(raw);
   profilesMap = payload.profilesMap || profilesMap;
   drawRoute(payload, note);
+  renderRouteMap(payload);
 }
 function drawRoute(payload, note){
+  routeTodayCustomers = (payload.customers || []).slice();
+  var viewedTech = payload.routeTechId || routeTechId || (me ? me.id : null);
+  var canEditRoute = !!me && (me.role === 'owner' || viewedTech === me.id);
   var pend = pendingSet();
   var html = '';
   if(note) html += '<div class="card"><p class="muted">' + esc(note) + '</p></div>';
   if(!payload.customers.length){
-    html += '<div class="card"><p class="muted">No stops scheduled for today. Enjoy the quiet — or check Customers for the week\'s list.</p></div>';
+    html += '<div class="card"><p class="muted">No stops on this route today. Use Add a stop above to put one on it.</p></div>';
   }
   var localOpen = localOpenMap();
   payload.customers.forEach(function(c){
@@ -537,10 +644,13 @@ function drawRoute(payload, note){
     var chip = last && last.ph != null
       ? '<span class="chip">Last: pH ' + esc(last.ph) + ' · ORP ' + esc(last.orp == null ? '—' : last.orp) + '</span>'
       : '<span class="chip">No readings yet</span>';
-    var techName = c.technician_id && payload.profilesMap[c.technician_id] ? payload.profilesMap[c.technician_id].name || payload.profilesMap[c.technician_id].email : 'Unassigned';
+    var effectiveTech = c._effectiveTechId || c._routeTechId || c.technician_id;
+    var techName = effectiveTech && payload.profilesMap[effectiveTech] ? payload.profilesMap[effectiveTech].name || payload.profilesMap[effectiveTech].email : 'Unassigned';
     var covTag = '';
     if(c._coveringFor) covTag = '<span class="chip done">Covering for ' + esc(c._coveringFor) + '</span>';
     else if(c._coveredByName) covTag = '<span class="chip">Covered by ' + esc(c._coveredByName) + ' today</span>';
+    if(c._addedToday) covTag += '<span class="chip done">Added</span>';
+    else if(c._movedToday) covTag += '<span class="chip done">Moved here today</span>';
     var action = '';
     if(openInfo){
       action = ' <span class="chip done">Checked in · ' + esc(fmtTime(openInfo.startedAt)) + '</span>' +
@@ -561,11 +671,18 @@ function drawRoute(payload, note){
       }
       action = '<div class="rowbtns">' + enrouteBtn + '<button class="ghost" data-act="checkin" data-cust="' + c.id + '">Check In</button></div>' + covBtn;
     }
+    var controls = '';
+    if(canEditRoute){
+      var others = routeRoster().filter(function(p){ return p.id !== effectiveTech; });
+      controls = '<div class="rowbtns"><select data-move-select="' + c.id + '" aria-label="Move this stop to another team member"><option value="">Move to…</option>' +
+        others.map(function(p){ return '<option value="' + p.id + '">' + esc(profName(p.id)) + '</option>'; }).join('') +
+        '</select><button class="ghost" data-route-act="remove" data-cust="' + c.id + '">Remove today</button></div>';
+    }
     html += '<div class="card stopcard" data-cust="' + c.id + '">' +
       '<h3>' + esc(c.name) + '</h3>' +
       '<div class="muted">' + esc(c.address || '') + '</div>' +
       '<div class="muted">Tech: ' + esc(techName) + '</div>' +
-      chip + covTag + action +
+      chip + covTag + action + controls +
       '</div>';
   });
   $('route-list').innerHTML = html;
@@ -607,7 +724,127 @@ function drawRoute(payload, note){
       }
     });
   });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-move-select]'), function(sel){
+    sel.addEventListener('click', function(ev){ ev.stopPropagation(); });
+    sel.addEventListener('change', function(){
+      var cust = payload.customers.filter(function(c){ return c.id === sel.getAttribute('data-move-select'); })[0];
+      if(cust && sel.value) saveRouteOverride(cust, sel.value);
+    });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-route-act="remove"]'), function(btn){
+    btn.addEventListener('click', function(ev){
+      ev.stopPropagation();
+      var cust = payload.customers.filter(function(c){ return c.id === btn.getAttribute('data-cust'); })[0];
+      if(cust && window.confirm('Remove ' + cust.name + ' from today\'s route?')) removeRouteStop(cust);
+    });
+  });
+  renderRouteSearch();
 }
+// Phase 12 override writes. An existing row is updated in place —
+// only technician_id changes, so created_by keeps naming the
+// original creator (the RLS rules in phase12.sql use it). A stop
+// with no row yet gets a fresh insert stamped with the editor's
+// membership id.
+function saveRouteOverride(cust, techId){
+  showErr('route-err', ''); showOk('route-ok', '');
+  var done = function(r){
+    if(r.error){ showErr('route-err', r.error.message); return; }
+    showOk('route-ok', 'Route updated for today.');
+    renderRoute();
+  };
+  if(cust._routeOverride && cust._routeOverride.id){
+    return sb.from('route_overrides').update({ technician_id: techId }).eq('id', cust._routeOverride.id).then(done);
+  }
+  var existing = routeOverridesByCustomer[cust.id];
+  if(existing && existing.id){
+    return sb.from('route_overrides').update({ technician_id: techId }).eq('id', existing.id).then(done);
+  }
+  return sb.from('route_overrides').insert({
+    business_id: me.business_id, customer_id: cust.id, service_date: dateKey(),
+    technician_id: techId, created_by: me.id
+  }).then(done);
+}
+function removeRouteStop(cust){
+  showErr('route-err', ''); showOk('route-ok', '');
+  // An added stop exists only because of its override row: deleting
+  // the row removes the stop outright. A scheduled (or coverage)
+  // stop is removed by nulling the override instead, so the removal
+  // keeps winning over schedule + coverage in the merge.
+  if(cust._addedToday && cust._routeOverride && cust._routeOverride.id){
+    return sb.from('route_overrides').delete().eq('id', cust._routeOverride.id).then(function(r){
+      if(r.error){ showErr('route-err', r.error.message); return; }
+      showOk('route-ok', 'Route updated for today.');
+      renderRoute();
+    });
+  }
+  return saveRouteOverride(cust, null);
+}
+// Completed-visit date keys per customer (the Phase 10 rule's input:
+// a visit counts when finished_at is set). Shared by the Routes
+// search and the Customers list chips.
+function loadCompletedVisitKeys(){
+  var start = new Date(); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - 6);
+  return sb.from('visits').select('customer_id, started_at, finished_at')
+    .eq('business_id', me.business_id).gte('started_at', start.toISOString())
+    .then(function(r){
+      var map = {};
+      (r.data || []).forEach(function(v){
+        if(!v.finished_at) return;
+        var k = dateKeyOf(new Date(v.started_at));
+        (map[v.customer_id] = map[v.customer_id] || []).push(k);
+      });
+      return map;
+    }, function(){ return {}; });
+}
+function loadRouteSearchData(){
+  var base = routeCustomersAll.length ? Promise.resolve(routeCustomersAll) : loadCustomersCache();
+  return base.then(function(list){
+    routeCustomersAll = list || [];
+    return loadCompletedVisitKeys().then(function(map){
+      routeCompletedKeys = map;
+      renderRouteSearch();
+    });
+  });
+}
+function renderRouteSearch(){
+  var box = $('route-search-results'), input = $('route-search');
+  if(!box || !input || !me) return;
+  var q = (input.value || '').trim().toLowerCase();
+  if(!q){
+    box.innerHTML = '<p class="muted">Search by name or address to add an extra stop for today.</p>';
+    return;
+  }
+  var onRoute = {};
+  routeTodayCustomers.forEach(function(c){ onRoute[c.id] = true; });
+  var matches = routeCustomersAll.filter(function(c){
+    return c.active !== false && !onRoute[c.id] &&
+      ((c.name || '').toLowerCase().indexOf(q) >= 0 || (c.address || '').toLowerCase().indexOf(q) >= 0);
+  }).slice(0, 12);
+  if(!matches.length){
+    box.innerHTML = '<p class="muted">No matching customers outside this route.</p>';
+    return;
+  }
+  box.innerHTML = matches.map(function(c){
+    var it = serviceItemFor(c, routeCompletedKeys[c.id] || [], new Date());
+    return '<div class="stepitem"><span style="flex:1"><strong>' + esc(c.name) + '</strong>' +
+      (it ? ' <span class="chip warn">' + esc(it.chip) + '</span>' : '') +
+      '<div class="muted">' + esc(c.address || '') + '</div>' +
+      '<div class="muted">Service day: ' + esc(c.service_day || 'Not set') + '</div></span>' +
+      '<button class="ghost small" data-route-add="' + c.id + '">Add</button></div>';
+  }).join('');
+  Array.prototype.forEach.call(box.querySelectorAll('[data-route-add]'), function(btn){
+    btn.addEventListener('click', function(){
+      var cust = routeCustomersAll.filter(function(c){ return c.id === btn.getAttribute('data-route-add'); })[0];
+      if(!cust) return;
+      btn.disabled = true; btn.textContent = 'Adding…';
+      saveRouteOverride(cust, routeTechId || me.id);
+    });
+  });
+}
+$('route-search').addEventListener('input', function(){
+  if(routeCustomersAll.length) renderRouteSearch();
+  else loadRouteSearchData();
+});
 
 /* ---------------- check-in (one tap; everything else optional) ---------------- */
 function doCheckin(customer){
@@ -724,7 +961,7 @@ function openCheckin(customer, routePayload){
     : (localRec ? { visitId: localRec.visitId, startedAt: localRec.startedAt } : null);
   ci = { customer: customer, visitId: openInfo ? openInfo.visitId : null, startedAt: openInfo ? new Date(openInfo.startedAt) : null, photos: [], steps: steps };
   stopMapWatch();
-  ['route','customers','notifications','map','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  ['route','customers','notifications','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-customer').classList.add('hidden');
   $('tab-checkin').classList.remove('hidden');
   $('ci-name').textContent = customer.name;
@@ -1037,7 +1274,7 @@ function renderCustomers(){
     }
     $('cust-list').innerHTML = list.map(function(c){
       var techName = c.technician_id && profilesMap[c.technician_id] ? (profilesMap[c.technician_id].name || profilesMap[c.technician_id].email) : 'Unassigned';
-      return '<div class="card"><h3>' + esc(c.name) + '</h3>' +
+      return '<div class="card" data-customer-card="' + c.id + '"><h3>' + esc(c.name) + '</h3>' +
         '<div class="muted">' + esc(c.address || '') + '</div>' +
         '<div class="muted">' + esc(c.service_day || '') + ' · ' + esc(techName) + ' · pH ' + esc(c.ph_min) + '–' + esc(c.ph_max) + ' · ORP ' + esc(c.orp_min) + '–' + esc(c.orp_max) + '</div>' +
         '<div class="rowbtns"><button class="ghost small" data-view="' + c.id + '">View</button>' +
@@ -1054,6 +1291,16 @@ function renderCustomers(){
       btn.addEventListener('click', function(){
         var c = list.filter(function(x){ return x.id === btn.getAttribute('data-view'); })[0];
         if(c) openCustomerDetail(c);
+      });
+    });
+    // Phase 12: the same Overdue / Due today chips as Notifications
+    // and the Routes search (serviceItemFor, Phase 10) on each row.
+    loadCompletedVisitKeys().then(function(keysByCust){
+      list.forEach(function(c){
+        var it = serviceItemFor(c, keysByCust[c.id] || [], new Date());
+        if(!it) return;
+        var head = document.querySelector('[data-customer-card="' + c.id + '"] h3');
+        if(head) head.innerHTML += ' <span class="chip warn">' + esc(it.chip) + '</span>';
       });
     });
     refreshProbeAlerts(list);
@@ -1783,7 +2030,7 @@ function renderReports(){
 function openCustomerDetail(c){
   detailCustomer = c;
   stopMapWatch();
-  ['route','customers','notifications','map','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  ['route','customers','notifications','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-checkin').classList.add('hidden');
   $('tab-customer').classList.remove('hidden');
   document.querySelectorAll('nav.tabs button').forEach(function(b){ b.classList.remove('active'); });
@@ -3083,10 +3330,10 @@ $('btn-cov-save').addEventListener('click', function(){
 //   GREEN  visited within the last 7 days and latest chemistry in range
 //          (a recent visit with no chemistry logged counts as green)
 //   GREY   no visits at all
-// Owners see every customer; techs see only customers assigned to them
-// (same filter as the route view). Location from "My location" / the
-// live dot is used on this device only — never sent to the server,
-// never stored.
+// Phase 12: the map renders only the viewed route's stops for today
+// (see renderRouteMap). Location from "My location" / the live dot
+// is used on this device only — never sent to the server, never
+// stored.
 var MAP_PIN_COLORS = { red: '#c0392b', yellow: '#b7791f', green: '#1e7d46', grey: '#7a8a91' };
 var mapState = { map: null, layer: null, myDot: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0 };
 
@@ -3124,7 +3371,7 @@ function mapPriority(c, last){
    lookups are cached permanently; "not found" results are cached for
    7 days (an address fixed later in Customers is a different key and
    is looked up fresh anyway); network failures are NOT cached, so
-   they retry the next time the Map view opens. */
+   they retry the next time the Routes view opens. */
 function geoCache(){
   try { return JSON.parse(localStorage.getItem('cf_geocache') || '{}'); } catch(e){ return {}; }
 }
@@ -3148,35 +3395,22 @@ function initMap(){
   setTimeout(function(){ if(mapState.map) mapState.map.invalidateSize(); }, 50);
 }
 
-function renderMap(){
+// Phase 12: the map lives in the Routes view and shows TODAY'S
+// STOPS ONLY — exactly the customers in the viewed route's final
+// list (payload.customers), with the same last-visit data the route
+// cards use. The standalone all-customers Map tab is gone.
+function renderRouteMap(payload){
   var status = $('map-status');
+  if(!status) return;
   if(typeof L === 'undefined'){
-    status.textContent = 'The map library could not load (offline?). Your customers are still in the Customers tab.';
+    status.textContent = 'The map library could not load (offline?). The stops list below still works.';
     return;
   }
   initMap();
   startMapWatch();
-  status.textContent = 'Loading customers…';
-  var q = sb.from('customers').select('*')
-    .eq('business_id', me.business_id).eq('active', true)
-    .order('name');
-  if(me.role === 'tech') q = q.eq('technician_id', me.id);
-  q.then(function(r){
-    if(r.error){ status.textContent = 'Could not load customers (offline?).'; return; }
-    var customers = r.data || [];
-    var ids = customers.map(function(c){ return c.id; });
-    var lastP = ids.length
-      ? sb.from('visits').select('customer_id, ph, orp, started_at').eq('business_id', me.business_id)
-          .in('customer_id', ids).order('started_at', { ascending: false })
-        .then(function(v){ return v.data || []; })
-      : Promise.resolve([]);
-    lastP.then(function(visits){
-      var lastByCust = {};
-      visits.forEach(function(v){ if(!lastByCust[v.customer_id]) lastByCust[v.customer_id] = v; });
-      drawMapPins(customers, lastByCust);
-      status.textContent = customers.length ? '' : 'No customers to show yet.';
-    });
-  });
+  var customers = (payload && payload.customers) || [];
+  drawMapPins(customers, (payload && payload.lastByCust) || {});
+  status.textContent = customers.length ? '' : 'No stops on this route today.';
 }
 
 function drawMapPins(customers, lastByCust){
@@ -3268,7 +3502,7 @@ function processGeoQueue(){
         }
       })
       .catch(function(){
-        // Network failure: not cached — retried next time the Map opens.
+        // Network failure: not cached — retried next time Routes opens.
         if(e.gen === mapState.gen){ e.unplaced = 'Could not look up the address (offline?)'; drawUnplaced(); }
       })
       .then(function(){
@@ -3279,7 +3513,7 @@ function processGeoQueue(){
 }
 
 /* Live location: a one-shot center on "My location", plus a live dot
-   kept current by watchPosition ONLY while the Map view is open
+   kept current by watchPosition ONLY while the Routes view is open
    (stopMapWatch runs on every navigation away). The position is never
    sent to the server and never stored. */
 function drawMyDot(lat, lng){

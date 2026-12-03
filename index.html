@@ -62,7 +62,7 @@
   h2.viewtitle{ font-size:20px; margin:6px 0 12px; }
   .photoprev{ display:flex; gap:8px; flex-wrap:wrap; margin-top:8px; }
   .photoprev img{ width:72px; height:72px; object-fit:cover; border-radius:8px; border:1px solid var(--line); }
-  /* Map view (Leaflet). z-index:0 keeps Leaflet's panes/controls inside
+  /* Routes map (Leaflet). z-index:0 keeps Leaflet's panes/controls inside
      the map's own stacking context so they never paint over the sticky
      header or the fixed tab bar. */
   #map-el{ height:52vh; min-height:300px; border-radius:14px; border:1px solid var(--line); position:relative; z-index:0; background:#dfe9ec; }
@@ -122,10 +122,34 @@
   <section id="view-app" class="hidden">
     <div class="queuebar" id="queuebar"></div>
 
-    <!-- ROUTE -->
+    <!-- ROUTES (Phase 12: Today's Stops + Map in one tab) -->
     <div id="tab-route">
-      <h2 class="viewtitle" id="route-title">Today's Stops</h2>
+      <h2 class="viewtitle" id="route-title">Routes</h2>
       <div class="card hidden" id="invite-banner">You have a team invitation — tap to view it in the Team tab.</div>
+      <div class="card hidden" id="route-tech-card">
+        <label for="route-tech-select">Route for</label>
+        <select id="route-tech-select"></select>
+        <p class="muted">Employers can view and customize any team member's route for today.</p>
+      </div>
+      <div id="map-el"></div>
+      <div class="maplegend">
+        <span><i style="background:#c0392b"></i>Needs attention</span>
+        <span><i style="background:#b7791f"></i>Due a look</span>
+        <span><i style="background:#1e7d46"></i>Good</span>
+        <span><i style="background:#7a8a91"></i>No data yet</span>
+      </div>
+      <div class="rowbtns"><button class="ghost" id="btn-map-loc">My location</button></div>
+      <p class="muted" id="map-locmsg"></p>
+      <p class="muted" id="map-status"></p>
+      <div id="map-unplaced"></div>
+      <div class="card" id="route-add-card">
+        <h3>Add a stop</h3>
+        <label for="route-search">Search customers</label>
+        <input id="route-search" type="search" placeholder="Customer name or address">
+        <div id="route-search-results"></div>
+      </div>
+      <div class="err" id="route-err"></div>
+      <div class="ok" id="route-ok"></div>
       <div id="route-list"></div>
       <div id="route-jobs"></div>
       <p class="muted" id="route-empty" class="hidden"></p>
@@ -283,22 +307,6 @@
     <div id="tab-notifications" class="hidden">
       <h2 class="viewtitle">Notifications</h2>
       <div id="notif-feed"></div>
-    </div>
-
-    <!-- MAP -->
-    <div id="tab-map" class="hidden">
-      <h2 class="viewtitle">Map</h2>
-      <div id="map-el"></div>
-      <div class="maplegend">
-        <span><i style="background:#c0392b"></i>Needs attention</span>
-        <span><i style="background:#b7791f"></i>Due a look</span>
-        <span><i style="background:#1e7d46"></i>Good</span>
-        <span><i style="background:#7a8a91"></i>No data yet</span>
-      </div>
-      <div class="rowbtns"><button class="ghost" id="btn-map-loc">My location</button></div>
-      <p class="muted" id="map-locmsg"></p>
-      <p class="muted" id="map-status"></p>
-      <div id="map-unplaced"></div>
     </div>
 
     <!-- OFFICE (Phase 2) -->
@@ -551,10 +559,9 @@
 </main>
 
 <nav class="tabs hidden" id="tabbar">
-  <button data-tab="route" class="active">Today's Stops</button>
+  <button data-tab="route" class="active">Routes</button>
   <button data-tab="customers">Customers</button>
   <button data-tab="notifications">Notifications <span id="tab-notifications-badge" class="tabbadge hidden"></span></button>
-  <button data-tab="map">Map</button>
   <button data-tab="office">Office</button>
   <button data-tab="coverage">Coverage</button>
   <button data-tab="team">Team</button>
