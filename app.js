@@ -353,7 +353,7 @@ function showTab(name){
   if(name === 'settings' && me && me.role !== 'owner') name = 'route';
   // The live location watch runs only while the Map view is open.
   if(name !== 'map') stopMapWatch();
-  ['route','customers','map','office','coverage','team','settings'].forEach(function(t){
+  ['route','customers','notifications','map','office','coverage','team','settings'].forEach(function(t){
     $('tab-' + t).classList.toggle('hidden', t !== name);
   });
   $('tab-checkin').classList.add('hidden');
@@ -363,6 +363,7 @@ function showTab(name){
   });
   if(name === 'route') renderRoute();
   if(name === 'customers') renderCustomers();
+  if(name === 'notifications') renderNotifications();
   if(name === 'map') renderMap();
   if(name === 'office') renderOffice();
   if(name === 'coverage') renderCoverage();
@@ -684,7 +685,7 @@ function openCheckin(customer, routePayload){
     : (localRec ? { visitId: localRec.visitId, startedAt: localRec.startedAt } : null);
   ci = { customer: customer, visitId: openInfo ? openInfo.visitId : null, startedAt: openInfo ? new Date(openInfo.startedAt) : null, photos: [], steps: steps };
   stopMapWatch();
-  ['route','customers','map','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  ['route','customers','notifications','map','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-customer').classList.add('hidden');
   $('tab-checkin').classList.remove('hidden');
   $('ci-name').textContent = customer.name;
@@ -991,6 +992,7 @@ function renderCustomers(){
     if(!list.length){
       $('cust-list').innerHTML = '<div class="card"><p class="muted">No customers yet.' + (isOwner ? ' Add the first one below.' : '') + '</p></div>';
       refreshProbeAlerts(list);
+      refreshNotifications();
       renderDosePanel();
       return;
     }
@@ -1016,6 +1018,7 @@ function renderCustomers(){
       });
     });
     refreshProbeAlerts(list);
+    refreshNotifications();
     renderDosePanel();
   });
 }
@@ -1600,7 +1603,7 @@ function renderReports(){
 function openCustomerDetail(c){
   detailCustomer = c;
   stopMapWatch();
-  ['route','customers','map','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  ['route','customers','notifications','map','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-checkin').classList.add('hidden');
   $('tab-customer').classList.remove('hidden');
   document.querySelectorAll('nav.tabs button').forEach(function(b){ b.classList.remove('active'); });
@@ -2125,8 +2128,9 @@ $('btn-dose-selected').addEventListener('click', function(){
 /* ---------------- Phase 9: in-app offline-probe alerts ---------------- */
 // When the device backend marks a pool's probe Offline (Stage 2:
 // ORP and pH frozen for 48h+), the employer and that pool's
-// assigned tech get an alert at the top of the Customers view,
-// plus a count badge on the Customers tab. Staff only — this lives
+// assigned tech get an alert at the top of the Customers view.
+// (The count badge moved to the Notifications tab in Phase 10.)
+// Staff only — this lives
 // in the app, never on the customer's public dashboard. The signal
 // comes from the same endpoint JSON the live section renders
 // (fetchLive): its notifications array carries a row of Type
@@ -2143,6 +2147,7 @@ $('btn-dose-selected').addEventListener('click', function(){
 // the cache instead of refetching (a failed check is the only
 // thing retried, on the next visit to the view).
 var probeAlertCache = {};   // customer_id -> { offline, since }
+var deviceNotifCache = {};  // customer_id -> endpoint notifications array (Phase 10 feed source, filled by the same sweep)
 var probeAlertVisible = []; // customer list from the latest renderCustomers
 function offlineSignal(live){
   if(!live || live.error) return null; // unknown — caller leaves it uncached
@@ -2166,7 +2171,7 @@ function refreshProbeAlerts(list){
     var paired = {};
     (r.data || []).forEach(function(d){ if(d.customer_id) paired[d.customer_id] = true; });
     var todo = visible.filter(function(c){ return paired[c.id] && !(c.id in probeAlertCache); });
-    fetchProbeStatuses(todo, drawProbeAlerts);
+    fetchProbeStatuses(todo, function(){ drawProbeAlerts(); refreshNotifications(); });
   });
 }
 function fetchProbeStatuses(targets, done){
@@ -2178,7 +2183,7 @@ function fetchProbeStatuses(targets, done){
         inFlight++;
         fetchLive(c, false, function(err, live){
           var sig = err ? null : offlineSignal(live);
-          if(sig) probeAlertCache[c.id] = sig;
+          if(sig){ probeAlertCache[c.id] = sig; deviceNotifCache[c.id] = (live && live.notifications) || []; }
           inFlight--; settled++;
           if(settled >= targets.length) done(); else pump();
         });
@@ -2191,9 +2196,6 @@ function drawProbeAlerts(){
     var s = probeAlertCache[c.id];
     return s && s.offline && canUseDashboard(c);
   });
-  var badge = $('tab-customers-badge');
-  badge.textContent = rows.length ? String(rows.length) : '';
-  badge.classList.toggle('hidden', !rows.length);
   if(!rows.length){ $('alerts-card').classList.add('hidden'); $('alerts-list').innerHTML = ''; return; }
   $('alerts-list').innerHTML = rows.map(function(c){
     var s = probeAlertCache[c.id];
@@ -2208,6 +2210,154 @@ function drawProbeAlerts(){
       var c = probeAlertVisible.filter(function(x){ return x.id === row.getAttribute('data-alert'); })[0];
       if(c) openCustomerDetail(c);
     });
+  });
+}
+
+/* ---------------- Phase 10: Notifications tab ---------------- */
+// One feed for everything the business side needs to see, behind
+// its own tab with an Instagram-style unseen-count badge:
+//   (a) Device notifications — every row of the endpoint JSON's
+//       notifications array from the last 30 days, all types
+//       (Device Offline, Low ORP Email, Chlorine Added, … — the
+//       same rows behind the emailed alerts). They ride the
+//       Phase 9 sweep: fetchProbeStatuses stashes each fetched
+//       customer's array in deviceNotifCache and the settle hook
+//       rebuilds this feed. No second fetch path.
+//   (b) Service due / overdue — computed here from customers +
+//       visits. A pool's due date D is the most recent date
+//       ≤ today whose weekday is the customer's service_day; the
+//       pool is covered when a completed visit (finished_at set —
+//       the route view's rule in finishRenderRoute) started on a
+//       date in [D, D+6]. Uncovered: "Due for service today" when
+//       D is today, "Service overdue" when D is in the past.
+// Visibility matches the rest of the app (canUseDashboard: the
+// owner sees every pool, a tech only pools assigned to them);
+// inactive customers never reach customersCache. Seen state is
+// per user, in localStorage (cf_notif_seen_<profile id>, capped
+// at 300 ids, oldest dropped): the tab badge counts feed items
+// not in the seen set, and opening the tab marks everything
+// currently listed as seen.
+var notifFeed = [];
+var notifFeedBuilt = false;
+function notifSeenKey(){ return 'cf_notif_seen_' + (me ? me.id : 'anon'); }
+function notifSeenList(){
+  try { var a = JSON.parse(localStorage.getItem(notifSeenKey()) || '[]'); return Array.isArray(a) ? a : []; }
+  catch(e){ return []; }
+}
+function notifSeenSet(){
+  var out = {};
+  notifSeenList().forEach(function(id){ out[id] = true; });
+  return out;
+}
+function notifMarkSeen(ids){
+  var arr = notifSeenList(), have = {};
+  arr.forEach(function(id){ have[id] = true; });
+  (ids || []).forEach(function(id){ if(id && !have[id]){ arr.push(id); have[id] = true; } });
+  if(arr.length > 300) arr = arr.slice(arr.length - 300);
+  try { localStorage.setItem(notifSeenKey(), JSON.stringify(arr)); } catch(e){}
+}
+function updateNotifBadge(){
+  var badge = $('tab-notifications-badge');
+  if(!badge) return;
+  var seen = notifSeenSet(), n = 0;
+  notifFeed.forEach(function(it){ if(!seen[it.id]) n++; });
+  badge.textContent = n ? String(n) : '';
+  badge.classList.toggle('hidden', !n);
+}
+// Pure due/overdue decision for one customer (exercised in Node):
+// completedKeys = local date keys (YYYY-MM-DD) of that customer's
+// completed visits. Returns the feed item, or null when the pool
+// is covered or has no usable service_day. The item id carries
+// the due date, so a new scheduled week produces a new id.
+function serviceItemFor(c, completedKeys, now){
+  var idx = WEEKDAY_NAMES.indexOf(c.service_day || '');
+  if(idx < 0) return null;
+  var start = new Date(now); start.setHours(0, 0, 0, 0);
+  var due = new Date(start);
+  due.setDate(due.getDate() - ((due.getDay() - idx + 7) % 7));
+  var dueKey = dateKeyOf(due);
+  var end = new Date(due); end.setDate(end.getDate() + 6);
+  var endKey = dateKeyOf(end);
+  var covered = (completedKeys || []).some(function(k){ return k >= dueKey && k <= endKey; });
+  if(covered) return null;
+  var days = Math.round((start - due) / 86400000);
+  var kind = days === 0 ? 'due' : 'overdue';
+  return {
+    id: c.id + '|' + dueKey + '|' + kind,
+    customerId: c.id, customer: c, kind: kind, time: due.getTime(),
+    line1: kind === 'due' ? 'Due for service today'
+      : 'Service overdue — was due ' + fmtServiceDate(dueKey) + ' · ' + days + (days === 1 ? ' day' : ' days') + ' overdue',
+    line2: '',
+    chip: kind === 'due' ? 'Due today' : 'Overdue', chipWarn: true
+  };
+}
+function refreshNotifications(){
+  if(!me) return Promise.resolve();
+  var visible = customersCache.filter(function(c){ return c.active !== false && canUseDashboard(c); });
+  var items = [];
+  var cutoff = Date.now() - 30 * 86400000;
+  visible.forEach(function(c){
+    (deviceNotifCache[c.id] || []).forEach(function(n){
+      if(!n || !n.time || n.time < cutoff) return;
+      items.push({
+        id: c.id + '|' + n.type + '|' + n.time,
+        customerId: c.id, customer: c, kind: 'device', time: n.time,
+        line1: n.title || n.type || 'Notification',
+        line2: (n.message && n.message !== n.title) ? n.message + ' · ' + liveWhen(n.time) : liveWhen(n.time),
+        chip: n.type === 'Device Offline' ? 'Offline' : (n.type || ''),
+        chipWarn: n.type === 'Device Offline'
+      });
+    });
+  });
+  // Completed visits can only cover a due date from 6 days back
+  // (the oldest possible D), so one small window query serves all.
+  var start = new Date(); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - 6);
+  var finish = function(visits){
+    var byCust = {};
+    (visits || []).forEach(function(v){
+      if(!v.finished_at) return; // completed = check-out finished (route view's rule)
+      var k = dateKeyOf(new Date(v.started_at));
+      (byCust[v.customer_id] = byCust[v.customer_id] || []).push(k);
+    });
+    var now = new Date();
+    visible.forEach(function(c){
+      if(!c.service_day) return;
+      var it = serviceItemFor(c, byCust[c.id] || [], now);
+      if(it) items.push(it);
+    });
+    items.sort(function(a, b){ return b.time - a.time; });
+    notifFeed = items;
+    notifFeedBuilt = true;
+    updateNotifBadge();
+    if(!$('tab-notifications').classList.contains('hidden')) drawNotifFeed();
+  };
+  return sb.from('visits').select('customer_id, started_at, finished_at')
+    .eq('business_id', me.business_id).gte('started_at', start.toISOString())
+    .then(function(r){ finish(r.data || []); }, function(){ finish([]); });
+}
+function drawNotifFeed(){
+  var el = $('notif-feed');
+  if(!notifFeed.length){ el.innerHTML = '<p class="muted">No notifications.</p>'; return; }
+  el.innerHTML = notifFeed.map(function(it, i){
+    return '<div class="stepitem" data-notif="' + i + '" style="cursor:pointer"><span style="flex:1">' + esc(it.customer.name) +
+      '<div class="muted">' + esc(it.line1) + '</div>' +
+      (it.line2 ? '<div class="muted">' + esc(it.line2) + '</div>' : '') +
+      '</span>' + (it.chip ? '<span class="chip' + (it.chipWarn ? ' warn' : '') + '">' + esc(it.chip) + '</span>' : '') + '</div>';
+  }).join('');
+  Array.prototype.forEach.call(document.querySelectorAll('[data-notif]'), function(row){
+    row.addEventListener('click', function(){
+      var it = notifFeed[Number(row.getAttribute('data-notif'))];
+      if(it && it.customer) openCustomerDetail(it.customer);
+    });
+  });
+}
+function renderNotifications(){
+  if(!notifFeedBuilt) $('notif-feed').innerHTML = '<p class="muted">Loading…</p>';
+  refreshNotifications().then(function(){
+    drawNotifFeed();
+    // Opening the tab marks everything currently listed as seen.
+    notifMarkSeen(notifFeed.map(function(it){ return it.id; }));
+    updateNotifBadge();
   });
 }
 
