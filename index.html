@@ -68,6 +68,7 @@
   #map-el{ height:52vh; min-height:300px; border-radius:14px; border:1px solid var(--line); position:relative; z-index:0; background:#dfe9ec; }
   .cf-pin{ background:none; border:none; }
   .cf-pin-dot{ width:22px; height:22px; border-radius:50%; border:3px solid #fff; box-shadow:0 1px 5px rgba(0,0,0,.45); }
+  .statusdot{ display:inline-block; width:12px; height:12px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 3px rgba(0,0,0,.4); vertical-align:-1px; margin-right:7px; }
   .maplegend{ display:flex; gap:12px; flex-wrap:wrap; margin:10px 2px 0; }
   .maplegend span{ display:flex; align-items:center; gap:5px; font-size:13px; color:var(--mut); }
   .maplegend i{ width:12px; height:12px; border-radius:50%; display:inline-block; border:2px solid #fff; box-shadow:0 0 3px rgba(0,0,0,.4); }
@@ -133,10 +134,10 @@
       </div>
       <div id="map-el"></div>
       <div class="maplegend">
-        <span><i style="background:#c0392b"></i>Needs attention</span>
-        <span><i style="background:#b7791f"></i>Due a look</span>
-        <span><i style="background:#1e7d46"></i>Good</span>
-        <span><i style="background:#7a8a91"></i>No data yet</span>
+        <span><i style="background:#c0392b"></i>Overdue</span>
+        <span><i style="background:#b7791f"></i>Due today</span>
+        <span><i style="background:#1e7d46"></i>Serviced / on track</span>
+        <span><i style="background:#7a8a91"></i>No service day</span>
       </div>
       <div class="rowbtns"><button class="ghost" id="btn-map-loc">My location</button></div>
       <p class="muted" id="map-locmsg"></p>
@@ -153,6 +154,47 @@
       <div id="route-list"></div>
       <div id="route-jobs"></div>
       <p class="muted" id="route-empty" class="hidden"></p>
+      <div class="card" id="dir-card">
+        <h3>All customers</h3>
+        <label for="dir-search">Search customers</label>
+        <input id="dir-search" type="search" placeholder="Customer name or address">
+        <div class="rowbtns hidden" id="dir-add-row"><button class="ghost" id="btn-dir-add">+ Add customer</button></div>
+      </div>
+      <div id="dir-list"></div>
+      <div class="card" id="cust-form-card">
+        <h3 id="cust-form-title">Add customer</h3>
+        <div class="err" id="cust-err"></div>
+        <label>Name</label><input id="cf-name" type="text">
+        <label>Address</label><input id="cf-address" type="text">
+        <div class="grid2">
+          <div><label>Phone</label><input id="cf-phone" type="tel"></div>
+          <div><label>Email</label><input id="cf-email" type="email"></div>
+        </div>
+        <div class="grid2">
+          <div><label>Service day</label>
+            <select id="cf-day">
+              <option>Monday</option><option>Tuesday</option><option>Wednesday</option>
+              <option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option>
+            </select></div>
+          <div><label>Technician</label><select id="cf-tech"></select></div>
+        </div>
+        <div class="grid2">
+          <div><label>pH min</label><input id="cf-phmin" type="number" step="0.1"></div>
+          <div><label>pH max</label><input id="cf-phmax" type="number" step="0.1"></div>
+          <div><label>ORP min</label><input id="cf-orpmin" type="number"></div>
+          <div><label>ORP max</label><input id="cf-orpmax" type="number"></div>
+        </div>
+        <h3>Notifications</h3>
+        <label>Arrival heads-up</label>
+        <label class="checkrow"><input type="radio" name="cf-arrival" value="at" checked><span>When the tech arrives</span></label>
+        <label class="checkrow"><input type="radio" name="cf-arrival" value="before"><span>15 minutes before arrival</span></label>
+        <label class="checkrow"><input type="radio" name="cf-arrival" value="off"><span>Off</span></label>
+        <label class="checkrow"><input type="checkbox" id="cf-notify-checkout" checked><span>Service complete email</span></label>
+        <label class="checkrow"><input type="checkbox" id="cf-notify-dose" checked><span>Chlorine dosed email</span></label>
+        <label class="checkrow"><input type="checkbox" id="cf-notify-alerts" checked><span>Pool problem alerts</span></label>
+        <button class="primary" id="btn-cust-save">Save customer</button>
+        <div class="rowbtns"><button class="ghost hidden" id="btn-cust-cancel">Cancel edit</button></div>
+      </div>
       <div class="card hidden" id="cov-form-card">
         <h3>Request coverage</h3>
         <div class="muted" id="cov-form-cust"></div>
@@ -250,59 +292,6 @@
       <p class="muted">Everything on this page is optional. Check Out works with nothing filled in.</p>
     </div>
 
-    <!-- CUSTOMERS -->
-    <div id="tab-customers" class="hidden">
-      <h2 class="viewtitle">Customers</h2>
-      <div class="card hidden" id="alerts-card">
-        <h3>Alerts</h3>
-        <div id="alerts-list"></div>
-      </div>
-      <div id="cust-list"></div>
-      <div class="card hidden" id="dose-card">
-        <h3>Dose chlorine</h3>
-        <p class="muted">Starts each selected pool's dispenser for that pool's own standard dose time. Doses run one pool at a time.</p>
-        <label class="checkrow"><input type="checkbox" id="dose-all"><span>Select all</span></label>
-        <div id="dose-list"></div>
-        <div class="rowbtns"><button class="primary" id="btn-dose-selected" disabled>Dose selected (0)</button></div>
-        <div class="muted" id="dose-progress"></div>
-        <div id="dose-results" style="margin-top:8px;"></div>
-      </div>
-      <div class="card" id="cust-form-card">
-        <h3 id="cust-form-title">Add customer</h3>
-        <div class="err" id="cust-err"></div>
-        <label>Name</label><input id="cf-name" type="text">
-        <label>Address</label><input id="cf-address" type="text">
-        <div class="grid2">
-          <div><label>Phone</label><input id="cf-phone" type="tel"></div>
-          <div><label>Email</label><input id="cf-email" type="email"></div>
-        </div>
-        <div class="grid2">
-          <div><label>Service day</label>
-            <select id="cf-day">
-              <option>Monday</option><option>Tuesday</option><option>Wednesday</option>
-              <option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option>
-            </select></div>
-          <div><label>Technician</label><select id="cf-tech"></select></div>
-        </div>
-        <div class="grid2">
-          <div><label>pH min</label><input id="cf-phmin" type="number" step="0.1"></div>
-          <div><label>pH max</label><input id="cf-phmax" type="number" step="0.1"></div>
-          <div><label>ORP min</label><input id="cf-orpmin" type="number"></div>
-          <div><label>ORP max</label><input id="cf-orpmax" type="number"></div>
-        </div>
-        <h3>Notifications</h3>
-        <label>Arrival heads-up</label>
-        <label class="checkrow"><input type="radio" name="cf-arrival" value="at" checked><span>When the tech arrives</span></label>
-        <label class="checkrow"><input type="radio" name="cf-arrival" value="before"><span>15 minutes before arrival</span></label>
-        <label class="checkrow"><input type="radio" name="cf-arrival" value="off"><span>Off</span></label>
-        <label class="checkrow"><input type="checkbox" id="cf-notify-checkout" checked><span>Service complete email</span></label>
-        <label class="checkrow"><input type="checkbox" id="cf-notify-dose" checked><span>Chlorine dosed email</span></label>
-        <label class="checkrow"><input type="checkbox" id="cf-notify-alerts" checked><span>Pool problem alerts</span></label>
-        <button class="primary" id="btn-cust-save">Save customer</button>
-        <div class="rowbtns"><button class="ghost hidden" id="btn-cust-cancel">Cancel edit</button></div>
-      </div>
-    </div>
-
     <!-- NOTIFICATIONS (Phase 10) -->
     <div id="tab-notifications" class="hidden">
       <h2 class="viewtitle">Notifications</h2>
@@ -312,6 +301,15 @@
     <!-- OFFICE (Phase 2) -->
     <div id="tab-office" class="hidden">
       <h2 class="viewtitle">Office</h2>
+      <div class="card hidden" id="dose-card">
+        <h3>Dose chlorine</h3>
+        <p class="muted">Starts each selected pool's dispenser for that pool's own standard dose time. Doses run one pool at a time.</p>
+        <label class="checkrow"><input type="checkbox" id="dose-all"><span>Select all</span></label>
+        <div id="dose-list"></div>
+        <div class="rowbtns"><button class="primary" id="btn-dose-selected" disabled>Dose selected (0)</button></div>
+        <div class="muted" id="dose-progress"></div>
+        <div id="dose-results" style="margin-top:8px;"></div>
+      </div>
       <div class="pills" id="office-pills">
         <button data-office="quotes" class="active">Quotes</button>
         <button data-office="jobs">Jobs</button>
@@ -394,7 +392,7 @@
 
     <!-- CUSTOMER DETAIL -->
     <div id="tab-customer" class="hidden">
-      <button class="ghost small" id="btn-back-customers">← Back to customers</button>
+      <button class="ghost small" id="btn-back-routes">← Back</button>
       <h2 class="viewtitle" id="cd-name" style="margin-top:10px;">Customer</h2>
       <div class="card" id="cd-info"></div>
       <div class="card" id="cd-dash-card">
@@ -571,7 +569,6 @@
 
 <nav class="tabs hidden" id="tabbar">
   <button data-tab="route" class="active">Routes</button>
-  <button data-tab="customers">Customers</button>
   <button data-tab="notifications">Notifications <span id="tab-notifications-badge" class="tabbadge hidden"></span></button>
   <button data-tab="office">Office</button>
   <button data-tab="coverage">Coverage</button>

@@ -371,7 +371,6 @@ function enterApp(){
       loadMyInvites();
       showTab('route');
       renderRoute();
-      renderCustomers();
       renderTeam();
       renderSteps();
       updateQueueBar();
@@ -397,7 +396,7 @@ function showTab(name){
   if(name === 'settings' && me && me.role !== 'owner') name = 'route';
   // The live location watch runs only while the Routes view is open.
   if(name !== 'route') stopMapWatch();
-  ['route','customers','notifications','office','coverage','team','settings'].forEach(function(t){
+  ['route','notifications','office','coverage','team','settings'].forEach(function(t){
     $('tab-' + t).classList.toggle('hidden', t !== name);
   });
   $('tab-checkin').classList.add('hidden');
@@ -406,7 +405,6 @@ function showTab(name){
     b.classList.toggle('active', b.getAttribute('data-tab') === name);
   });
   if(name === 'route'){ drawInviteBanner(); renderRoute(); }
-  if(name === 'customers') renderCustomers();
   if(name === 'notifications') renderNotifications();
   if(name === 'office') renderOffice();
   if(name === 'coverage') renderCoverage();
@@ -547,6 +545,7 @@ function loadRouteOverrides(customers){
 function renderRoute(){
   var day = todayName();
   $('route-title').textContent = 'Routes · ' + day;
+  renderDirectory(); // Phase 14: the directory lives in this view now
   var bounds = dayBoundsISO();
   renderRoutePicker();
   loadRouteSearchData();
@@ -593,7 +592,8 @@ function finishRenderRoute(customers, bounds){
           .in('customer_id', ids)
         .then(function(v){ return v.data || []; })
       : Promise.resolve([]);
-    return Promise.all([visitedP, lastP, bodyP]).then(function(res){
+    var keysP = loadCompletedVisitKeys(); // Phase 14: feeds customerStatus for rows + pins
+    return Promise.all([visitedP, lastP, bodyP, keysP]).then(function(res){
       var bodyByCust = {};
       res[2].forEach(function(b){ if(!bodyByCust[b.customer_id]) bodyByCust[b.customer_id] = b.id; });
       customers.forEach(function(c){ c._bodyId = bodyByCust[c.id] || null; });
@@ -605,7 +605,7 @@ function finishRenderRoute(customers, bounds){
       });
       var lastByCust = {};
       res[1].forEach(function(v){ if(!lastByCust[v.customer_id]) lastByCust[v.customer_id] = v; });
-      var payload = { customers: customers, visitedIds: visitedIds, openVisits: openVisits, lastByCust: lastByCust, profilesMap: profilesMap, templateSteps: template ? template.steps : DEFAULT_STEPS, savedAt: Date.now(), routeTechId: routeTechId };
+      var payload = { customers: customers, visitedIds: visitedIds, openVisits: openVisits, lastByCust: lastByCust, completedKeys: res[3] || {}, profilesMap: profilesMap, templateSteps: template ? template.steps : DEFAULT_STEPS, savedAt: Date.now(), routeTechId: routeTechId };
       try { localStorage.setItem('cf_route_' + dateKey(), JSON.stringify(payload)); } catch(e){}
       drawRoute(payload);
       renderRouteMap(payload);
@@ -644,6 +644,12 @@ function drawRoute(payload, note){
     var chip = last && last.ph != null
       ? '<span class="chip">Last: pH ' + esc(last.ph) + ' · ORP ' + esc(last.orp == null ? '—' : last.orp) + '</span>'
       : '<span class="chip">No readings yet</span>';
+    // Phase 14: the unified status dot + chip (customerStatus).
+    var stKeys = (payload.completedKeys && payload.completedKeys[c.id]) || [];
+    if(payload.visitedIds[c.id] && stKeys.indexOf(dateKey()) < 0) stKeys = stKeys.concat([dateKey()]);
+    var st = customerStatus(c, stKeys, new Date());
+    var statusDot = '<span class="statusdot" style="background:' + STATUS_HEX[st.color] + '"></span>';
+    var statusChip = '<span class="chip' + (st.key === 'overdue' ? ' warn' : (st.key === 'done' ? ' done' : '')) + '">' + esc(st.label) + '</span>';
     var effectiveTech = c._effectiveTechId || c._routeTechId || c.technician_id;
     var techName = effectiveTech && payload.profilesMap[effectiveTech] ? payload.profilesMap[effectiveTech].name || payload.profilesMap[effectiveTech].email : 'Unassigned';
     var covTag = '';
@@ -679,10 +685,10 @@ function drawRoute(payload, note){
         '</select><button class="ghost" data-route-act="remove" data-cust="' + c.id + '">Remove today</button></div>';
     }
     html += '<div class="card stopcard" data-cust="' + c.id + '">' +
-      '<h3>' + esc(c.name) + '</h3>' +
+      '<h3>' + statusDot + esc(c.name) + '</h3>' +
       '<div class="muted">' + esc(c.address || '') + '</div>' +
       '<div class="muted">Tech: ' + esc(techName) + '</div>' +
-      chip + covTag + action + controls +
+      chip + statusChip + covTag + action + controls +
       '</div>';
   });
   $('route-list').innerHTML = html;
@@ -781,7 +787,7 @@ function removeRouteStop(cust){
 }
 // Completed-visit date keys per customer (the Phase 10 rule's input:
 // a visit counts when finished_at is set). Shared by the Routes
-// search and the Customers list chips.
+// search, the Phase 14 directory, and route/map status.
 function loadCompletedVisitKeys(){
   var start = new Date(); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - 6);
   return sb.from('visits').select('customer_id, started_at, finished_at')
@@ -961,7 +967,7 @@ function openCheckin(customer, routePayload){
     : (localRec ? { visitId: localRec.visitId, startedAt: localRec.startedAt } : null);
   ci = { customer: customer, visitId: openInfo ? openInfo.visitId : null, startedAt: openInfo ? new Date(openInfo.startedAt) : null, photos: [], steps: steps };
   stopMapWatch();
-  ['route','customers','notifications','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  ['route','notifications','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-customer').classList.add('hidden');
   $('tab-checkin').classList.remove('hidden');
   $('ci-name').textContent = customer.name;
@@ -1253,61 +1259,138 @@ function flushQueue(){
 window.addEventListener('online', flushQueue);
 
 /* ---------------- customers ---------------- */
-function renderCustomers(){
+/* ---------------- Phase 14: directory + unified customer status -------
+   The Customers tab is retired: Today's Stops, the Map, and the
+   customer directory all live in the Routes tab. renderDirectory()
+   replaces the old renderCustomers(): it sets up the customer form
+   (moved into the Routes view, below the directory), renders the
+   directory, and runs the same end-of-render hooks the Customers
+   view used to run — the Phase 9 probe sweep and the Phase 10
+   notifications rebuild — so both still fire at sign-in (enterApp
+   reaches here through renderRoute) and on every Routes render. */
+var STATUS_HEX = { red: '#c0392b', amber: '#b7791f', green: '#1e7d46', grey: '#7a8a91' };
+var dirRows = []; // latest buildDirectoryRows output; the directory search filters this
+
+// One status language for every surface (Routes stop rows, the
+// directory, map pins), built on the Phase 10 rule (serviceItemFor):
+// a completed visit has finished_at set and is bucketed by the
+// local date of started_at, covering the window [D, D+6] around the
+// most recent scheduled day D. Pure — exercised in Node.
+function customerStatus(c, completedKeys, now){
+  now = now || new Date();
+  var keys = completedKeys || [];
+  var start = new Date(now); start.setHours(0, 0, 0, 0);
+  if(keys.indexOf(dateKeyOf(start)) >= 0) return { key: 'done', color: 'green', label: 'Serviced today' };
+  var it = serviceItemFor(c, keys, now);
+  if(it && it.kind === 'overdue'){
+    var days = Math.round((start.getTime() - it.time) / 86400000);
+    return { key: 'overdue', color: 'red', label: 'Overdue · ' + days + (days === 1 ? ' day' : ' days') };
+  }
+  if(it && it.kind === 'due') return { key: 'due', color: 'amber', label: 'Due today' };
+  if(WEEKDAY_NAMES.indexOf(c.service_day || '') >= 0) return { key: 'ontrack', color: 'green', label: 'Due ' + c.service_day };
+  return { key: 'unscheduled', color: 'grey', label: 'No service day' };
+}
+// Days from today's weekday to the customer's next scheduled day
+// (0 = today), or null when there is no usable service_day.
+function nextDueInDays(c, now){
+  var idx = WEEKDAY_NAMES.indexOf(c.service_day || '');
+  if(idx < 0) return null;
+  return (idx - (now || new Date()).getDay() + 7) % 7;
+}
+// Pure directory ordering (exercised in Node): overdue first (most
+// days overdue first), then due today, then on-track / serviced by
+// next due weekday (soonest first), then unscheduled; name breaks
+// ties. A serviced-today pool whose day is today sorts a full week
+// out within the on-track group.
+function buildDirectoryRows(list, keysByCust, now){
+  now = now || new Date();
+  var start = new Date(now); start.setHours(0, 0, 0, 0);
+  var rows = (list || []).map(function(c){
+    var keys = (keysByCust || {})[c.id] || [];
+    var st = customerStatus(c, keys, now);
+    var daysOverdue = 0;
+    if(st.key === 'overdue'){
+      var it = serviceItemFor(c, keys, now);
+      if(it) daysOverdue = Math.round((start.getTime() - it.time) / 86400000);
+    }
+    var nextIn = nextDueInDays(c, now);
+    if(nextIn === 0 && st.key !== 'due') nextIn = 7;
+    var rank = st.key === 'overdue' ? 0 : st.key === 'due' ? 1 : st.key === 'unscheduled' ? 3 : 2;
+    return { c: c, st: st, rank: rank, daysOverdue: daysOverdue, nextIn: nextIn == null ? 99 : nextIn };
+  });
+  rows.sort(function(a, b){
+    if(a.rank !== b.rank) return a.rank - b.rank;
+    if(a.rank === 0 && a.daysOverdue !== b.daysOverdue) return b.daysOverdue - a.daysOverdue;
+    if(a.rank === 2 && a.nextIn !== b.nextIn) return a.nextIn - b.nextIn;
+    return String(a.c.name || '').localeCompare(String(b.c.name || ''));
+  });
+  return rows;
+}
+function renderDirectory(){
+  if(!me || !$('dir-list')) return;
   var isOwner = me.role === 'owner';
   $('cust-form-card').classList.toggle('hidden', !isOwner);
-  if(!editingCustomerId) resetCustomerForm(); // fresh defaults each visit to the tab
+  $('dir-add-row').classList.toggle('hidden', !isOwner);
+  if(!editingCustomerId) resetCustomerForm(); // fresh defaults each render, as the old Customers view did
   var techSel = $('cf-tech');
+  var prevTech = techSel.value;
   techSel.innerHTML = '<option value="">Unassigned</option>' + Object.keys(profilesMap).map(function(id){
     var p = profilesMap[id];
     return '<option value="' + id + '">' + esc(p.name || p.email) + ' (' + p.role + ')</option>';
   }).join('');
-  sb.from('customers').select('*').eq('business_id', me.business_id).eq('active', true).order('name').then(function(r){
-    var list = r.data || [];
-    customersCache = list;
-    if(!list.length){
-      $('cust-list').innerHTML = '<div class="card"><p class="muted">No customers yet.' + (isOwner ? ' Add the first one below.' : '') + '</p></div>';
+  if(prevTech && profilesMap[prevTech]) techSel.value = prevTech;
+  loadCustomersCache().then(function(list){
+    // Directory visibility: the owner sees every customer; a tech
+    // sees only pools assigned to them (canUseDashboard — the same
+    // rule the Notifications feed and the dose panel use).
+    var visible = list.filter(function(c){ return canUseDashboard(c); });
+    return loadCompletedVisitKeys().then(function(keysByCust){
+      dirRows = buildDirectoryRows(visible, keysByCust, new Date());
+      drawDirectoryList();
       refreshProbeAlerts(list);
       refreshNotifications();
-      renderDosePanel();
-      return;
-    }
-    $('cust-list').innerHTML = list.map(function(c){
-      var techName = c.technician_id && profilesMap[c.technician_id] ? (profilesMap[c.technician_id].name || profilesMap[c.technician_id].email) : 'Unassigned';
-      return '<div class="card" data-customer-card="' + c.id + '"><h3>' + esc(c.name) + '</h3>' +
-        '<div class="muted">' + esc(c.address || '') + '</div>' +
-        '<div class="muted">' + esc(c.service_day || '') + ' · ' + esc(techName) + ' · pH ' + esc(c.ph_min) + '–' + esc(c.ph_max) + ' · ORP ' + esc(c.orp_min) + '–' + esc(c.orp_max) + '</div>' +
-        '<div class="rowbtns"><button class="ghost small" data-view="' + c.id + '">View</button>' +
-        (isOwner ? '<button class="ghost small" data-edit="' + c.id + '">Edit</button>' : '') + '</div>' +
-        '</div>';
-    }).join('');
-    Array.prototype.forEach.call(document.querySelectorAll('[data-edit]'), function(btn){
-      btn.addEventListener('click', function(){
-        var c = list.filter(function(x){ return x.id === btn.getAttribute('data-edit'); })[0];
-        if(c) fillCustomerForm(c);
-      });
     });
-    Array.prototype.forEach.call(document.querySelectorAll('[data-view]'), function(btn){
-      btn.addEventListener('click', function(){
-        var c = list.filter(function(x){ return x.id === btn.getAttribute('data-view'); })[0];
-        if(c) openCustomerDetail(c);
-      });
-    });
-    // Phase 12: the same Overdue / Due today chips as Notifications
-    // and the Routes search (serviceItemFor, Phase 10) on each row.
-    loadCompletedVisitKeys().then(function(keysByCust){
-      list.forEach(function(c){
-        var it = serviceItemFor(c, keysByCust[c.id] || [], new Date());
-        if(!it) return;
-        var head = document.querySelector('[data-customer-card="' + c.id + '"] h3');
-        if(head) head.innerHTML += ' <span class="chip warn">' + esc(it.chip) + '</span>';
-      });
-    });
-    refreshProbeAlerts(list);
-    refreshNotifications();
-    renderDosePanel();
   });
 }
+function drawDirectoryList(){
+  var el = $('dir-list');
+  if(!el || !me) return;
+  var q = (($('dir-search').value || '').trim().toLowerCase());
+  var rows = dirRows.filter(function(r){
+    return !q || (r.c.name || '').toLowerCase().indexOf(q) >= 0 || (r.c.address || '').toLowerCase().indexOf(q) >= 0;
+  });
+  if(!dirRows.length){
+    el.innerHTML = '<div class="card"><p class="muted">No customers yet.' + (me.role === 'owner' ? ' Add the first one below.' : '') + '</p></div>';
+    return;
+  }
+  if(!rows.length){
+    el.innerHTML = '<div class="card"><p class="muted">No customers match your search.</p></div>';
+    return;
+  }
+  el.innerHTML = rows.map(function(r){
+    var c = r.c;
+    var techName = c.technician_id && profilesMap[c.technician_id] ? (profilesMap[c.technician_id].name || profilesMap[c.technician_id].email) : 'Unassigned';
+    var chipCls = r.st.key === 'overdue' ? ' warn' : (r.st.key === 'done' ? ' done' : '');
+    return '<div class="card stopcard" data-dir-cust="' + c.id + '">' +
+      '<h3><span class="statusdot" style="background:' + STATUS_HEX[r.st.color] + '"></span>' + esc(c.name) + '</h3>' +
+      '<div class="muted">' + esc(c.address || '') + '</div>' +
+      '<div class="muted">' + esc(c.service_day || 'No service day') + ' · ' + esc(techName) + '</div>' +
+      '<span class="chip' + chipCls + '">' + esc(r.st.label) + '</span>' +
+      '</div>';
+  }).join('');
+  Array.prototype.forEach.call(el.querySelectorAll('[data-dir-cust]'), function(row){
+    row.addEventListener('click', function(){
+      var r = dirRows.filter(function(x){ return x.c.id === row.getAttribute('data-dir-cust'); })[0];
+      if(r) openCustomerDetail(r.c);
+    });
+  });
+}
+$('dir-search').addEventListener('input', drawDirectoryList);
+$('btn-dir-add').addEventListener('click', function(){
+  resetCustomerForm();
+  $('cust-form-card').scrollIntoView();
+});
+
 // Phase 6: the customer form's arrival heads-up radio group.
 function arrivalModeValue(){
   var r = document.querySelector('input[name="cf-arrival"]:checked');
@@ -1373,7 +1456,7 @@ $('btn-cust-save').addEventListener('click', function(){
   if(!row.name){ showErr('cust-err','Name is required.'); return; }
   var finishSave = function(r){
     if(r.error){ showErr('cust-err', r.error.message); return; }
-    var done = function(){ resetCustomerForm(); renderCustomers(); renderRoute(); };
+    var done = function(){ resetCustomerForm(); renderDirectory(); renderRoute(); };
     if(!editingCustomerId && r.data){
       sb.from('bodies_of_water').insert({ business_id: me.business_id, customer_id: r.data.id, name: 'Main Pool' }).then(done);
     } else done();
@@ -1661,6 +1744,7 @@ function fillOfficeForms(){
 function renderOffice(){
   loadCustomersCache().then(function(){
     fillOfficeForms();
+    renderDosePanel(); // Phase 14: the dose card lives at the top of this view now
     setOfficeSection(officeSection);
   });
 }
@@ -2030,17 +2114,36 @@ function renderReports(){
 function openCustomerDetail(c){
   detailCustomer = c;
   stopMapWatch();
-  ['route','customers','notifications','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
+  ['route','notifications','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-checkin').classList.add('hidden');
   $('tab-customer').classList.remove('hidden');
   document.querySelectorAll('nav.tabs button').forEach(function(b){ b.classList.remove('active'); });
   $('cd-name').textContent = c.name;
+  // Phase 14: contact actions live here (the fields are the
+  // customers.phone / customers.email columns the form writes).
+  // Each button renders only when its data exists; Directions
+  // needs an address to send to Google Maps.
+  var contactBtns = '';
+  if(c.phone){
+    contactBtns += '<a class="btnlink" href="tel:' + esc(c.phone) + '">Call</a>' +
+      '<a class="btnlink" href="sms:' + esc(c.phone) + '">Text</a>';
+  }
+  if(c.email) contactBtns += '<a class="btnlink" href="mailto:' + esc(c.email) + '">Email</a>';
+  if(c.address) contactBtns += '<a class="btnlink" href="https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(c.address) + '" target="_blank" rel="noopener">Directions</a>';
   $('cd-info').innerHTML =
     '<div class="muted">' + esc(c.address || '') + '</div>' +
     '<div class="muted">' + esc(c.service_day || '') + ' · Tech: ' + esc(techNameOf(c.technician_id)) + '</div>' +
     '<div class="muted">pH ' + esc(c.ph_min) + '–' + esc(c.ph_max) + ' · ORP ' + esc(c.orp_min) + '–' + esc(c.orp_max) + '</div>' +
     (c.phone ? '<div class="muted">' + esc(c.phone) + '</div>' : '') +
-    (c.email ? '<div class="muted">' + esc(c.email) + '</div>' : '');
+    (c.email ? '<div class="muted">' + esc(c.email) + '</div>' : '') +
+    (contactBtns ? '<div class="rowbtns">' + contactBtns + '</div>' : '') +
+    (me.role === 'owner' ? '<div class="rowbtns"><button class="ghost" id="cd-edit-btn">Edit customer</button></div>' : '');
+  var editBtn = $('cd-edit-btn');
+  if(editBtn) editBtn.addEventListener('click', function(){
+    fillCustomerForm(c);
+    showTab('route');
+    $('cust-form-card').scrollIntoView();
+  });
   renderDetailBodies();
   renderDetailEquipment();
   renderDetailHistory();
@@ -2050,7 +2153,7 @@ function openCustomerDetail(c){
   renderDetailLive(c);
   window.scrollTo(0, 0);
 }
-$('btn-back-customers').addEventListener('click', function(){ detailCustomer = null; showTab('customers'); });
+$('btn-back-routes').addEventListener('click', function(){ detailCustomer = null; showTab('route'); });
 function renderDetailBodies(){
   if(!detailCustomer) return;
   sb.from('bodies_of_water').select('*').eq('customer_id', detailCustomer.id).order('name').then(function(r){
@@ -2581,7 +2684,7 @@ $('btn-cd-dose').addEventListener('click', function(){
   });
 });
 
-/* ----- multi-select dosing panel (Customers view) ----- */
+/* ----- multi-select dosing panel (Office view, Phase 14) ----- */
 // Lists every customer with a dispenser paired that this viewer
 // may dose: owners see all of them, techs only their assigned
 // customers. Doses run strictly one at a time (serial) so the
@@ -2683,8 +2786,10 @@ $('btn-dose-selected').addEventListener('click', function(){
 /* ---------------- Phase 9: in-app offline-probe alerts ---------------- */
 // When the device backend marks a pool's probe Offline (Stage 2:
 // ORP and pH frozen for 48h+), the employer and that pool's
-// assigned tech get an alert at the top of the Customers view.
-// (The count badge moved to the Notifications tab in Phase 10.)
+// assigned tech are alerted in the Notifications tab (Phase 10).
+// (Phase 9 originally drew an Alerts card on the Customers view;
+// Phase 14 removed the card with the tab — this sweep now only
+// fills the caches the Notifications feed reads.)
 // Staff only — this lives
 // in the app, never on the customer's public dashboard. The signal
 // comes from the same endpoint JSON the live section renders
@@ -2698,12 +2803,12 @@ $('btn-dose-selected').addEventListener('click', function(){
 // bounded to probe-paired customers this viewer may see
 // (canUseDashboard: owner = all, tech = assigned only), run at
 // most 3 fetches at a time, and definitive results are cached for
-// the session, so re-entering the Customers tab re-renders from
+// the session, so re-entering the Routes view re-renders from
 // the cache instead of refetching (a failed check is the only
 // thing retried, on the next visit to the view).
 var probeAlertCache = {};   // customer_id -> { offline, since }
 var deviceNotifCache = {};  // customer_id -> endpoint notifications array (Phase 10 feed source, filled by the same sweep)
-var probeAlertVisible = []; // customer list from the latest renderCustomers
+var probeAlertVisible = []; // customer list from the latest directory render
 function offlineSignal(live){
   if(!live || live.error) return null; // unknown — caller leaves it uncached
   var off = null;
@@ -2747,25 +2852,11 @@ function fetchProbeStatuses(targets, done){
   })();
 }
 function drawProbeAlerts(){
-  var rows = probeAlertVisible.filter(function(c){
-    var s = probeAlertCache[c.id];
-    return s && s.offline && canUseDashboard(c);
-  });
-  if(!rows.length){ $('alerts-card').classList.add('hidden'); $('alerts-list').innerHTML = ''; return; }
-  $('alerts-list').innerHTML = rows.map(function(c){
-    var s = probeAlertCache[c.id];
-    return '<div class="stepitem" data-alert="' + c.id + '" style="cursor:pointer"><span style="flex:1">' + esc(c.name) +
-      '<div class="muted">Probe offline — readings frozen for 2+ days' +
-      (s.since ? ' · flagged ' + esc(liveWhen(s.since)) : '') + '</div></span>' +
-      '<span class="chip warn">Offline</span></div>';
-  }).join('');
-  $('alerts-card').classList.remove('hidden');
-  Array.prototype.forEach.call(document.querySelectorAll('[data-alert]'), function(row){
-    row.addEventListener('click', function(){
-      var c = probeAlertVisible.filter(function(x){ return x.id === row.getAttribute('data-alert'); })[0];
-      if(c) openCustomerDetail(c);
-    });
-  });
+  // Phase 14: the Customers-view Alerts card no longer exists —
+  // offline-probe alerts surface in the Notifications tab feed
+  // (Phase 10), which reads deviceNotifCache, filled by this same
+  // sweep. refreshProbeAlerts / fetchProbeStatuses are unchanged;
+  // there is simply no card left to draw.
 }
 
 /* ---------------- Phase 10: Notifications tab ---------------- */
@@ -3446,23 +3537,24 @@ $('btn-cov-save').addEventListener('click', function(){
   saveSettings({ coverage_auto: covAutoMode(), coverage_auto_techs: techs }, 'cov-ok');
 });
 
-/* ---------------- map (priority pins + live location dot) ---------------- */
-// Pin priority is computed from each customer's MOST RECENT VISIT — the
-// only chemistry the app itself holds. Live probe readings live in the
-// device backend (Sheets/Apps Script) and reach only the public customer
-// dashboard, so a paired probe's stale/offline state is not visible here
-// and is NOT a pin signal. Rules, evaluated in order (deterministic):
-//   RED    the latest visit's pH or ORP is outside the customer's range
-//   YELLOW no visit in the last 7 days, or the latest pH is within 0.2 of
-//          a range limit / the latest ORP within 50 of a limit
-//   GREEN  visited within the last 7 days and latest chemistry in range
-//          (a recent visit with no chemistry logged counts as green)
-//   GREY   no visits at all
+/* ---------------- map (status pins + live location dot) ---------------- */
+// Phase 14: a pin's COLOR comes from the unified customerStatus
+// (service schedule: red = overdue, amber = due today, green =
+// serviced today / on track, grey = no service day) — the same
+// status the Routes list and the directory show, so every surface
+// agrees. This replaces the pre-Phase 14 chemistry-first pin
+// priority as the color source. mapPriority below still computes
+// the chemistry verdict from each customer's MOST RECENT VISIT and
+// is kept for the popup's reason line (the popup keeps its
+// chemistry info: the priority reason plus the last test's date,
+// pH and ORP). Live probe readings live in the device backend
+// (Sheets/Apps Script) and reach only the public customer
+// dashboard, so a paired probe's stale/offline state is not
+// visible here and is NOT a pin signal.
 // Phase 12: the map renders only the viewed route's stops for today
 // (see renderRouteMap). Location from "My location" / the live dot
 // is used on this device only — never sent to the server, never
 // stored.
-var MAP_PIN_COLORS = { red: '#c0392b', yellow: '#b7791f', green: '#1e7d46', grey: '#7a8a91' };
 var mapState = { map: null, layer: null, myDot: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0 };
 
 function mapPriority(c, last){
@@ -3537,15 +3629,15 @@ function renderRouteMap(payload){
   initMap();
   startMapWatch();
   var customers = (payload && payload.customers) || [];
-  drawMapPins(customers, (payload && payload.lastByCust) || {});
+  drawMapPins(customers, (payload && payload.lastByCust) || {}, (payload && payload.completedKeys) || {});
   status.textContent = customers.length ? '' : 'No stops on this route today.';
 }
 
-function drawMapPins(customers, lastByCust){
+function drawMapPins(customers, lastByCust, completedKeys){
   mapState.gen++;
   mapState.entries = customers.map(function(c){
     var last = lastByCust[c.id] || null;
-    return { customer: c, last: last, prio: mapPriority(c, last), gen: mapState.gen, placed: false, unplaced: null };
+    return { customer: c, last: last, prio: mapPriority(c, last), status: customerStatus(c, (completedKeys || {})[c.id] || [], new Date()), gen: mapState.gen, placed: false, unplaced: null };
   });
   mapState.pending = [];
   mapState.fitted = false;
@@ -3568,7 +3660,7 @@ function placePin(e, lat, lng){
   e.placed = true;
   var icon = L.divIcon({
     className: 'cf-pin',
-    html: '<div class="cf-pin-dot" style="background:' + MAP_PIN_COLORS[e.prio.color] + '"></div>',
+    html: '<div class="cf-pin-dot" style="background:' + STATUS_HEX[e.status.color] + '"></div>',
     iconSize: [22, 22], iconAnchor: [11, 11]
   });
   var marker = L.marker([lat, lng], { icon: icon }).addTo(mapState.layer);
@@ -3580,6 +3672,7 @@ function placePin(e, lat, lng){
     : '';
   node.innerHTML = '<strong>' + esc(e.customer.name) + '</strong>' +
     '<div class="muted">' + esc(e.customer.address || '') + '</div>' +
+    '<div>' + esc(e.status.label) + '</div>' +
     '<div>' + esc(e.prio.reason) + '</div>' + lastLine +
     '<div class="rowbtns"><button class="ghost small" type="button">Open customer</button></div>';
   node.querySelector('button').addEventListener('click', function(){
