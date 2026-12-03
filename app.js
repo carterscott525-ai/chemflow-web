@@ -990,6 +990,7 @@ function renderCustomers(){
     customersCache = list;
     if(!list.length){
       $('cust-list').innerHTML = '<div class="card"><p class="muted">No customers yet.' + (isOwner ? ' Add the first one below.' : '') + '</p></div>';
+      refreshProbeAlerts(list);
       renderDosePanel();
       return;
     }
@@ -1014,6 +1015,7 @@ function renderCustomers(){
         if(c) openCustomerDetail(c);
       });
     });
+    refreshProbeAlerts(list);
     renderDosePanel();
   });
 }
@@ -2119,6 +2121,95 @@ $('btn-dose-selected').addEventListener('click', function(){
     updateDoseCount();
   });
 });
+
+/* ---------------- Phase 9: in-app offline-probe alerts ---------------- */
+// When the device backend marks a pool's probe Offline (Stage 2:
+// ORP and pH frozen for 48h+), the employer and that pool's
+// assigned tech get an alert at the top of the Customers view,
+// plus a count badge on the Customers tab. Staff only — this lives
+// in the app, never on the customer's public dashboard. The signal
+// comes from the same endpoint JSON the live section renders
+// (fetchLive): its notifications array carries a row of Type
+// "Device Offline" for each day a pool stays offline (entries are
+// {time, type, title, message}, the shape dashboard.html merges).
+// A pool counts as offline NOW only when no newer probe reading
+// has arrived since the newest such row: a differing reading both
+// clears the backend's Offline state and advances latest.time past
+// the notice, which is how recovery shows up here. Checks are
+// bounded to probe-paired customers this viewer may see
+// (canUseDashboard: owner = all, tech = assigned only), run at
+// most 3 fetches at a time, and definitive results are cached for
+// the session, so re-entering the Customers tab re-renders from
+// the cache instead of refetching (a failed check is the only
+// thing retried, on the next visit to the view).
+var probeAlertCache = {};   // customer_id -> { offline, since }
+var probeAlertVisible = []; // customer list from the latest renderCustomers
+function offlineSignal(live){
+  if(!live || live.error) return null; // unknown — caller leaves it uncached
+  var off = null;
+  (live.notifications || []).forEach(function(n){
+    if(n && n.type === 'Device Offline' && (!off || (n.time || 0) > (off.time || 0))) off = n;
+  });
+  if(!off) return { offline: false, since: null };
+  var lt = live.latest && live.latest.time;
+  if(lt && off.time && lt > off.time) return { offline: false, since: null };
+  return { offline: true, since: off.time || null };
+}
+function refreshProbeAlerts(list){
+  probeAlertVisible = list || [];
+  drawProbeAlerts();
+  if(!business || !business.device_endpoint) return;
+  var visible = probeAlertVisible.filter(function(c){ return c.dashboard_token && canUseDashboard(c); });
+  if(!visible.length) return;
+  sb.from('devices').select('customer_id').eq('business_id', me.business_id).eq('device_type', 'probe').then(function(r){
+    if(r.error) return;
+    var paired = {};
+    (r.data || []).forEach(function(d){ if(d.customer_id) paired[d.customer_id] = true; });
+    var todo = visible.filter(function(c){ return paired[c.id] && !(c.id in probeAlertCache); });
+    fetchProbeStatuses(todo, drawProbeAlerts);
+  });
+}
+function fetchProbeStatuses(targets, done){
+  var i = 0, inFlight = 0, settled = 0;
+  if(!targets.length){ done(); return; }
+  (function pump(){
+    while(inFlight < 3 && i < targets.length){
+      (function(c){
+        inFlight++;
+        fetchLive(c, false, function(err, live){
+          var sig = err ? null : offlineSignal(live);
+          if(sig) probeAlertCache[c.id] = sig;
+          inFlight--; settled++;
+          if(settled >= targets.length) done(); else pump();
+        });
+      })(targets[i++]);
+    }
+  })();
+}
+function drawProbeAlerts(){
+  var rows = probeAlertVisible.filter(function(c){
+    var s = probeAlertCache[c.id];
+    return s && s.offline && canUseDashboard(c);
+  });
+  var badge = $('tab-customers-badge');
+  badge.textContent = rows.length ? String(rows.length) : '';
+  badge.classList.toggle('hidden', !rows.length);
+  if(!rows.length){ $('alerts-card').classList.add('hidden'); $('alerts-list').innerHTML = ''; return; }
+  $('alerts-list').innerHTML = rows.map(function(c){
+    var s = probeAlertCache[c.id];
+    return '<div class="stepitem" data-alert="' + c.id + '" style="cursor:pointer"><span style="flex:1">' + esc(c.name) +
+      '<div class="muted">Probe offline — readings frozen for 2+ days' +
+      (s.since ? ' · flagged ' + esc(liveWhen(s.since)) : '') + '</div></span>' +
+      '<span class="chip warn">Offline</span></div>';
+  }).join('');
+  $('alerts-card').classList.remove('hidden');
+  Array.prototype.forEach.call(document.querySelectorAll('[data-alert]'), function(row){
+    row.addEventListener('click', function(){
+      var c = probeAlertVisible.filter(function(x){ return x.id === row.getAttribute('data-alert'); })[0];
+      if(c) openCustomerDetail(c);
+    });
+  });
+}
 
 /* ---------------- Phase 3: my devices (Settings, owner-only) ---------------- */
 function renderDevices(){

@@ -37,6 +37,7 @@
   nav.tabs{ position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid var(--line); display:flex; z-index:20; }
   nav.tabs button{ flex:1; background:none; border:none; padding:12px 4px 14px; font-size:13px; color:var(--mut); font-weight:600; }
   nav.tabs button.active{ color:var(--teal); }
+  .tabbadge{ display:inline-block; min-width:18px; padding:1px 5px; margin-left:4px; border-radius:9px; background:var(--red); color:#fff; font-size:11px; font-weight:700; line-height:1.5; vertical-align:2px; }
   .checkrow{ display:flex; align-items:center; gap:12px; padding:12px 10px; border:1px solid var(--line); border-radius:10px; margin-bottom:8px; background:#fff; }
   .checkrow input{ width:24px; height:24px; flex:none; }
   .checkrow span{ font-size:15px; }
@@ -227,6 +228,10 @@
     <!-- CUSTOMERS -->
     <div id="tab-customers" class="hidden">
       <h2 class="viewtitle">Customers</h2>
+      <div class="card hidden" id="alerts-card">
+        <h3>Alerts</h3>
+        <div id="alerts-list"></div>
+      </div>
       <div id="cust-list"></div>
       <div class="card hidden" id="dose-card">
         <h3>Dose chlorine</h3>
@@ -529,7 +534,7 @@
 
 <nav class="tabs hidden" id="tabbar">
   <button data-tab="route" class="active">Today's Stops</button>
-  <button data-tab="customers">Customers</button>
+  <button data-tab="customers">Customers <span id="tab-customers-badge" class="tabbadge hidden"></span></button>
   <button data-tab="map">Map</button>
   <button data-tab="office">Office</button>
   <button data-tab="coverage">Coverage</button>
