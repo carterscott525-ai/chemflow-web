@@ -204,12 +204,14 @@ $('btn-auth-main').addEventListener('click', function(){
     sb.auth.signUp({ email: email, password: pw }).then(function(r){
       if(r.error){ showErr('auth-err', r.error.message); return; }
       if(!r.data.session){ showOk('auth-ok','Account created — check your email to confirm, then sign in.'); setAuthMode(false); return; }
+      rememberEmail(email); // Phase 20: a session-creating sign-up signs in too
       authLinkBlocked = false; // explicit fresh sign-in supersedes an expired-link landing
       boot();
     });
   } else {
     sb.auth.signInWithPassword({ email: email, password: pw }).then(function(r){
       if(r.error){ showErr('auth-err', r.error.message); return; }
+      rememberEmail(email); // Phase 20: fastest sign-in on this device next time
       authLinkBlocked = false; // explicit fresh sign-in supersedes an expired-link landing
       boot();
     });
@@ -229,7 +231,12 @@ $('btn-signout').addEventListener('click', function(){ sb.auth.signOut().then(fu
    PASSWORD_RECOVERY event, in any order) boot(), enterApp() and
    showTab() all refuse to run until the reset is completed or
    cancelled, and completing it signs the recovery session OUT instead
-   of booting into the app with it. */
+   of booting into the app with it.
+   Phase 20 (owner override, from his live test): the guard above still
+   holds DURING the reset, but a successful save no longer signs the
+   session out — the user just proved ownership with the email link,
+   so completeResetToApp() exits recovery mode and boots straight into
+   the app on the live session. The Cancel path still signs out. */
 /* Phase 16 pure auth-link helpers (kept dependency-free for the harness) */
 function parseAuthHash(hash){
   var out = { type: null, error: null, errorCode: null, errorDescription: null };
@@ -274,17 +281,91 @@ function applyResetEmail(input, user){
   input.readOnly = true;
   return true;
 }
+/* Phase 20 hardening of the Phase 19 prefill. Why v19 missed in the
+   owner's live test: the card is first shown synchronously from the
+   arrival-hash snapshot (init block below) in the SAME task that
+   created the Supabase client — the client consumes the hash and
+   establishes the session only in its async init chain, so that first
+   getUser() necessarily found no session and returned a null user.
+   The only retry was the single PASSWORD_RECOVERY listener; if that
+   event was emitted before the listener won the race (or was missed),
+   nothing ever attempted the prefill again, and getUser() (a server
+   round-trip) was the only source tried. Fixes: try getSession()
+   FIRST (the session user is readable locally as soon as the hash is
+   consumed), fall back to getUser(); re-attempt on every auth event
+   while recovery mode is active; and run a short retry loop while in
+   recovery mode. The never-worse fallback is unchanged: total failure
+   leaves the field blank/editable with no error shown. */
 function prefillResetEmail(auth, input){
   var el = input || $('reset-email');
   if(!el || el.value) return Promise.resolve(false);
   var a = auth || sb.auth;
-  if(!a || typeof a.getUser !== 'function') return Promise.resolve(false);
-  return a.getUser().then(function(r){
-    var user = (r && r.data) ? r.data.user : null;
-    return applyResetEmail(el, user);
-  }, function(){ return false; });
+  if(!a) return Promise.resolve(false);
+  var fromSession = (typeof a.getSession === 'function')
+    ? a.getSession().then(function(r){
+        var s = (r && r.data) ? r.data.session : null;
+        return applyResetEmail(el, s ? s.user : null);
+      }, function(){ return false; })
+    : Promise.resolve(false);
+  return fromSession.then(function(filled){
+    if(filled || el.value) return true;
+    if(typeof a.getUser !== 'function') return false;
+    return a.getUser().then(function(r){
+      var user = (r && r.data) ? r.data.user : null;
+      return applyResetEmail(el, user);
+    }, function(){ return false; });
+  });
 }
-/* End of Phase 19 helpers */
+var resetPrefillTimer = null;
+var resetPrefillTries = 0;
+function ensureResetPrefillRetries(){
+  if(resetPrefillTimer) return; // a loop is already running
+  if(!recoveryMode) return;
+  var el = $('reset-email');
+  if(el && el.value) return; // already filled
+  resetPrefillTries = 0;
+  var step = function(){
+    resetPrefillTimer = null;
+    if(!recoveryMode) return; // recovery exited: do not reschedule
+    var elNow = $('reset-email');
+    if(elNow && elNow.value) return; // filled: stop
+    resetPrefillTries++;
+    prefillResetEmail().then(function(){
+      if(!recoveryMode) return;
+      var elDone = $('reset-email');
+      if(elDone && elDone.value) return;
+      if(resetPrefillTries < 6) resetPrefillTimer = setTimeout(step, 700);
+    });
+  };
+  resetPrefillTimer = setTimeout(step, 700);
+}
+function stopResetPrefillRetries(){
+  if(resetPrefillTimer){ clearTimeout(resetPrefillTimer); resetPrefillTimer = null; }
+}
+/* End of Phase 19/20 prefill helpers */
+/* Phase 20: remembered sign-in email. The last email that successfully
+   reset a password or signed in on this device is kept in localStorage
+   and prefilled on the sign-in form (initial load and every return to
+   the sign-in view), so signing in again takes only the password. A
+   value the user typed themselves is never overwritten. */
+var LAST_EMAIL_KEY = 'cf_last_email';
+function rememberEmail(email){
+  var e = String(email || '').trim();
+  if(!e) return false;
+  try { localStorage.setItem(LAST_EMAIL_KEY, e); return true; } catch(err){ return false; }
+}
+function rememberedEmail(){
+  try { return String(localStorage.getItem(LAST_EMAIL_KEY) || ''); } catch(e){ return ''; }
+}
+function prefillSignInEmail(input){
+  var el = input || $('auth-email');
+  if(!el || el.value) return false; // never overwrite a typed email
+  var e = rememberedEmail();
+  if(!e) return false;
+  el.value = e;
+  return true;
+}
+/* End of Phase 20 remembered-email helpers */
 var initialAuthDecision = authHashDecision(initialAuthHash);
 var recoveryMode = initialAuthDecision.action === 'recovery';
 var authLinkBlocked = initialAuthDecision.action === 'error';
@@ -301,7 +382,10 @@ function showResetCard(){
   window.scrollTo(0, 0);
   // Phase 19: fill the account email in the background (never delays
   // the card; a failed lookup just leaves the field as it was).
+  // Phase 20: also arm the retry loop — the first attempt can race
+  // the client establishing the recovery session (see Phase 20 note).
   prefillResetEmail();
+  ensureResetPrefillRetries();
 }
 function enterRecoveryMode(){
   recoveryMode = true;
@@ -310,6 +394,7 @@ function enterRecoveryMode(){
 }
 function showSignInCard(message){
   recoveryMode = false;
+  stopResetPrefillRetries(); // Phase 20: no prefill timers outlive recovery
   $('view-auth').classList.remove('hidden');
   $('view-app').classList.add('hidden');
   $('tabbar').classList.add('hidden');
@@ -319,6 +404,9 @@ function showSignInCard(message){
   setAuthMode(false);
   showErr('auth-err','');
   showOk('auth-ok', message || '');
+  // Phase 20: fastest possible sign-in — the remembered email is
+  // already filled in; only the password needs typing.
+  prefillSignInEmail();
   window.scrollTo(0, 0);
 }
 function showAuthLinkError(){
@@ -337,6 +425,10 @@ function guardAppEntry(){
 function leaveRecoveryToSignIn(message){
   if(leavingRecovery) return;
   leavingRecovery = true;
+  // Phase 20: capture the reset account's email BEFORE clearing the
+  // card, so the sign-in form can be prefilled with it.
+  var knownEmail = ($('reset-email') && $('reset-email').value) || '';
+  stopResetPrefillRetries();
   // Exit recovery mode BEFORE sign-out so no auth event fired by the
   // sign-out can be mistaken for a fresh recovery, and clear the hash
   // so a later reload boots as a plain signed-out visit.
@@ -347,11 +439,41 @@ function leaveRecoveryToSignIn(message){
     $('reset-password').value = '';
     $('reset-email').value = '';
     showSignInCard(message);
+    // The reset account's email wins over the remembered-email prefill
+    // (it is the identity this reset was for); unknown -> the
+    // remembered prefill inside showSignInCard stands.
+    if(knownEmail){ var ae = $('auth-email'); if(ae) ae.value = knownEmail; }
   };
   sb.auth.signOut().then(done, done);
 }
+function completeResetToApp(){
+  // Phase 20 success path (owner override of the Phase 16 bounce): the
+  // password was just saved on a live recovery session — the user
+  // proved ownership via the email link, so they ARE signed in. Exit
+  // recovery mode and boot into the app on that session; do NOT sign
+  // out. Capture the account email first: it feeds the remembered
+  // email (fast sign-in next time) and the boot-failure fallback.
+  var email = ($('reset-email') && $('reset-email').value) || '';
+  if(email) rememberEmail(email);
+  stopResetPrefillRetries();
+  recoveryMode = false;
+  if(location.hash) history.replaceState(null, '', location.pathname + location.search);
+  $('reset-password').value = '';
+  if($('reset-email')) $('reset-email').value = '';
+  boot(function(){
+    // Should not happen (the recovery session is live), but never
+    // strand the user on a dead card: fall back to sign-in with the
+    // reset account's email already filled in.
+    showSignInCard('Password updated — sign in with your new password.');
+    if(email){ var ae = $('auth-email'); if(ae) ae.value = email; }
+  });
+}
 sb.auth.onAuthStateChange(function(event){
   if(event === 'PASSWORD_RECOVERY') enterRecoveryMode();
+  // Phase 20: ANY auth event while recovery mode is active is another
+  // chance to land the email prefill (the session may only become
+  // readable after one of these fires).
+  else if(recoveryMode) prefillResetEmail();
 });
 if(authLinkBlocked) showAuthLinkError();
 else if(recoveryMode) showResetCard();
@@ -375,9 +497,10 @@ $('btn-reset-save').addEventListener('click', function(){
     btn.disabled = false;
     if(r.error){ showErr('reset-err', r.error.message); return; }
     showOk('reset-ok','Password updated.');
-    // Do NOT boot into the app on the recovery session: sign it out and
-    // land on sign-in so the user proves the new password works.
-    leaveRecoveryToSignIn('Password updated — sign in with your new password.');
+    // Phase 20 (owner override): no sign-in bounce — the recovery
+    // session is live and ownership was just proven, so enter the app
+    // directly on it.
+    completeResetToApp();
   });
 });
 $('btn-reset-cancel').addEventListener('click', function(){
@@ -413,12 +536,15 @@ function loadMemberships(user){
   });
 }
 
-function boot(){
+function boot(onFail){
   // Phase 16: a recovery session (or an expired-link landing) must never
   // boot into the app, whatever order the auth events arrived in.
   if(guardAppEntry()) return;
   sb.auth.getUser().then(function(r){
-    if(r.error || !r.data.user){ return; }
+    // Phase 20: optional onFail lets the post-reset entry fall back to
+    // sign-in if the user somehow cannot be established; all other
+    // callers pass nothing and keep the silent return.
+    if(r.error || !r.data.user){ if(typeof onFail === 'function') onFail(); return; }
     var user = r.data.user;
     myUid = user.id;
     myEmail = user.email || '';
@@ -4541,5 +4667,6 @@ if('serviceWorker' in navigator){
 }
 resetCustomerForm();
 setAuthMode(false);
+prefillSignInEmail(); // Phase 20: remembered email ready on first paint
 sb.auth.getSession().then(function(s){ if(s.data && s.data.session) boot(); });
 })();
