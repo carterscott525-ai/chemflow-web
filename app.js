@@ -508,8 +508,11 @@ function loadTemplate(){
 function showTab(name){
   // Phase 16: no home/tab navigation while recovery mode is active.
   if(guardAppEntry()) return;
-  // Settings are owner-only (Carter, 2026-11-28) — a tech never lands here.
-  if(name === 'settings' && me && me.role !== 'owner') name = 'route';
+  // Phase 18: the Settings tab opens for every signed-in user,
+  // but the business-settings cards stay owner-only (Carter,
+  // 2026-11-28: techs change nothing permanent) — they are hidden
+  // from techs below and their renderers are not called. A tech
+  // lands on the personal "My service reminders" card (+ About).
   // The live location watch runs only while the Routes view is open.
   if(name !== 'route') stopMapWatch();
   ['route','notifications','office','coverage','team','settings'].forEach(function(t){
@@ -525,7 +528,15 @@ function showTab(name){
   if(name === 'office') renderOffice();
   if(name === 'coverage') renderCoverage();
   if(name === 'team') renderTeam();
-  if(name === 'settings'){ renderSteps(); renderDefaults(); renderTypes(); renderDevices(); renderCoverageSettings(); }
+  if(name === 'settings'){
+    var isOwner = !!(me && me.role === 'owner');
+    Array.prototype.forEach.call(document.querySelectorAll('.owner-card'), function(el){
+      el.classList.toggle('hidden', !isOwner);
+    });
+    if(isOwner){ renderSteps(); renderDefaults(); renderTypes(); renderCoverageSettings(); }
+    renderDevices();
+    renderQuoteReminders();
+  }
 }
 document.querySelectorAll('nav.tabs button').forEach(function(b){
   b.addEventListener('click', function(){ showTab(b.getAttribute('data-tab')); });
@@ -1885,21 +1896,45 @@ Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), 
 });
 
 /* ----- quotes ----- */
-/* Phase 17: a quote can be a REGULAR SERVICE plan — technician,
+/* Phase 17: a quote can carry a SERVICE PLAN — technician,
    service day, frequency, start/end dates. The employer forwards
    it by text/email (device share links, below), then approves it
    MANUALLY here; approval writes the plan through to the customer
    (applyQuotePlan), whose route and due math then follow it.
    Quotes are fully editable: Edit loads the same form, prefilled,
-   and saving an approved plan quote re-applies its plan. */
+   and saving an approved plan quote re-applies its plan.
+   Phase 18: there is no "regular service" switch — the plan
+   fields are a plain, always-visible section of the form, and a
+   quote IS a plan exactly when it has BOTH a technician and a
+   service day (isPlanQuote). The is_regular_service column is
+   still written, derived the same way, so stored data agrees. */
 function freqLabel(f){
   return f === 'biweekly' ? 'every 2 weeks' : f === 'monthly' ? 'monthly' : 'weekly';
+}
+// THE plan-ness rule (Phase 18): technician AND service day set.
+// Every Phase 17 read of is_regular_service now goes through this.
+function isPlanQuote(q){
+  return !!(q && q.technician_id && q.service_day);
+}
+// Pure derivation of the plan columns from the form's values:
+// plan fields are only stored when the quote is a plan; the
+// technician assignment itself is always stored as chosen.
+function quotePlanFields(techId, day, freq, start, end){
+  var isPlan = !!(techId && day);
+  return {
+    is_regular_service: isPlan,
+    technician_id: techId || null,
+    service_day: isPlan ? day : null,
+    frequency: isPlan ? (freq || 'weekly') : null,
+    service_start: isPlan ? (start || null) : null,
+    service_end: isPlan ? (end || null) : null
+  };
 }
 // One-line plan description, shared by the quote card and the
 // forwarded summary. Pure apart from the roster lookup.
 function quotePlanLine(q){
-  if(!q || !q.is_regular_service) return '';
-  var line = 'Regular service: ' + freqLabel(q.frequency) + ' on ' + (q.service_day || '') + 's, assigned to ' + techNameOf(q.technician_id);
+  if(!isPlanQuote(q)) return '';
+  var line = 'Service plan: ' + freqLabel(q.frequency) + ' on ' + (q.service_day || '') + 's, assigned to ' + techNameOf(q.technician_id);
   if(q.service_start) line += ', starting ' + fmtDateOnly(q.service_start);
   if(q.service_end) line += ', through ' + fmtDateOnly(q.service_end);
   return line;
@@ -1968,17 +2003,13 @@ function clearQuotePlan(q){
     if(c && c.service_quote_id === q.id) Object.assign(c, patch);
   });
 }
-function drawQuotePlan(){ $('qf-plan').classList.toggle('hidden', !$('qf-regular').checked); }
-$('qf-regular').addEventListener('change', drawQuotePlan);
 $('btn-quote-cancel').addEventListener('click', function(){ resetQuoteForm(); });
 function resetQuoteForm(){
   editingQuoteId = null; editingQuote = null;
   $('quote-form-title').textContent = 'New quote';
   $('qf-title').value = ''; $('qf-details').value = ''; $('qf-amount').value = '';
-  $('qf-regular').checked = false;
   $('qf-tech').value = ''; $('qf-day').value = 'Thursday'; $('qf-freq').value = 'weekly';
   $('qf-start').value = dateKey(); $('qf-end').value = '';
-  drawQuotePlan();
   $('btn-quote-cancel').classList.add('hidden');
   showErr('qf-err', '');
 }
@@ -1989,13 +2020,11 @@ function fillQuoteForm(q){
   $('qf-title').value = q.title || '';
   $('qf-amount').value = q.amount != null ? q.amount : '';
   $('qf-details').value = q.details || '';
-  $('qf-regular').checked = !!q.is_regular_service;
   $('qf-tech').value = q.technician_id || '';
   $('qf-day').value = q.service_day || 'Thursday';
   $('qf-freq').value = q.frequency || 'weekly';
   $('qf-start').value = q.service_start || '';
   $('qf-end').value = q.service_end || '';
-  drawQuotePlan();
   $('btn-quote-cancel').classList.remove('hidden');
   showErr('qf-err', '');
   $('quote-form-card').scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -2009,56 +2038,108 @@ $('qf-customer').addEventListener('change', function(){
   if(c.service_day) $('qf-day').value = c.service_day;
   $('qf-tech').value = c.technician_id || '';
 });
-function renderQuotes(){
-  sb.from('quotes').select('*').eq('business_id', me.business_id).order('created_at', { ascending: false }).then(function(r){
-    var list = r.data || [];
-    if(r.error){ $('quotes-list').innerHTML = '<div class="card"><p class="muted">Could not load quotes (offline?).</p></div>'; return; }
-    if(!list.length){ $('quotes-list').innerHTML = '<div class="card"><p class="muted">No quotes yet.</p></div>'; return; }
-    $('quotes-list').innerHTML = list.map(function(q){
-      var acts = '';
-      if(me.role === 'owner'){
-        if(q.status === 'draft') acts += '<button class="ghost small" data-qact="send" data-q="' + q.id + '">Mark sent</button>';
-        if(q.status === 'draft' || q.status === 'sent') acts += '<button class="ghost small" data-qact="approve" data-q="' + q.id + '">Approve → create job</button><button class="ghost small" data-qact="decline" data-q="' + q.id + '">Decline</button>';
-        if(q.status === 'approved') acts += '<button class="ghost small" data-qact="unapprove" data-q="' + q.id + '">Un-approve</button><button class="ghost small" data-qact="decline" data-q="' + q.id + '">Decline</button>';
-        acts += '<button class="ghost small" data-qact="edit" data-q="' + q.id + '">Edit</button>';
-        var fl = quoteForwardLinks(q);
-        acts += '<a class="btnlink" href="' + esc(fl.sms) + '">Text quote</a><a class="btnlink" href="' + esc(fl.mail) + '">Email quote</a>';
-        acts += '<button class="ghost small" data-qact="del" data-q="' + q.id + '">Delete</button>';
-      }
-      return '<div class="card"><h3>' + esc(q.title) + ' · ' + money(q.amount) + '</h3>' +
-        '<div class="muted">' + esc(custName(q.customer_id)) + ' · ' + esc(q.status) + ' · ' + new Date(q.created_at).toLocaleDateString('en-US') + '</div>' +
-        (q.details ? '<div class="muted">' + esc(q.details) + '</div>' : '') +
-        (q.is_regular_service ? '<div class="muted">' + esc(quotePlanLine(q)) + '</div>' : '') +
-        (acts ? '<div class="rowbtns">' + acts + '</div>' : '') + '</div>';
-    }).join('');
-    Array.prototype.forEach.call(document.querySelectorAll('[data-qact]'), function(btn){
-      btn.addEventListener('click', function(){
-        var q = list.filter(function(x){ return x.id === btn.getAttribute('data-q'); })[0];
-        if(q) quoteAction(q, btn.getAttribute('data-qact'));
-      });
+/* Phase 18: the quotes list is searchable + filterable. The
+   full list is cached on fetch (quotesListCache); the search box
+   and the status/technician selects filter it client-side and
+   re-render without refetching. Filters combine (AND). */
+var quotesListCache = [];
+// Pure filter test (harness-exercised): search matches the
+// quote's title, its details, or its customer's name.
+function quoteMatchesFilters(q, f){
+  if(f.status && q.status !== f.status) return false;
+  if(f.tech === 'none'){ if(q.technician_id) return false; }
+  else if(f.tech && q.technician_id !== f.tech) return false;
+  if(f.search){
+    var hay = ((q.title || '') + '\n' + (q.details || '') + '\n' + custName(q.customer_id)).toLowerCase();
+    if(hay.indexOf(f.search) < 0) return false;
+  }
+  return true;
+}
+function currentQuoteFilters(){
+  return {
+    search: ($('quotes-search').value || '').trim().toLowerCase(),
+    status: $('quotes-status-filter').value,
+    tech: $('quotes-tech-filter').value
+  };
+}
+// The technician filter offers every team member who has at
+// least one quote (plus the static All / Unassigned options);
+// the current selection survives the rebuild when it still fits.
+function buildQuoteTechFilter(){
+  var sel = $('quotes-tech-filter');
+  var cur = sel.value;
+  var seen = {}, opts = '<option value="">All technicians</option><option value="none">Unassigned</option>';
+  quotesListCache.forEach(function(q){
+    if(q.technician_id && !seen[q.technician_id]){
+      seen[q.technician_id] = true;
+      opts += '<option value="' + q.technician_id + '">' + esc(techNameOf(q.technician_id)) + '</option>';
+    }
+  });
+  sel.innerHTML = opts;
+  var has = Array.prototype.some.call(sel.options, function(o){ return o.value === cur; });
+  sel.value = has ? cur : '';
+}
+function drawQuotesList(){
+  var listEl = $('quotes-list');
+  if(!quotesListCache.length){ listEl.innerHTML = '<div class="card"><p class="muted">No quotes yet.</p></div>'; return; }
+  var f = currentQuoteFilters();
+  var list = quotesListCache.filter(function(q){ return quoteMatchesFilters(q, f); });
+  if(!list.length){ listEl.innerHTML = '<div class="card"><p class="muted">No quotes match.</p></div>'; return; }
+  listEl.innerHTML = list.map(function(q){
+    var acts = '';
+    if(me.role === 'owner'){
+      if(q.status === 'draft') acts += '<button class="ghost small" data-qact="send" data-q="' + q.id + '">Mark sent</button>';
+      if(q.status === 'draft' || q.status === 'sent') acts += '<button class="ghost small" data-qact="approve" data-q="' + q.id + '">Approve → create job</button><button class="ghost small" data-qact="decline" data-q="' + q.id + '">Decline</button>';
+      if(q.status === 'approved') acts += '<button class="ghost small" data-qact="unapprove" data-q="' + q.id + '">Un-approve</button><button class="ghost small" data-qact="decline" data-q="' + q.id + '">Decline</button>';
+      acts += '<button class="ghost small" data-qact="edit" data-q="' + q.id + '">Edit</button>';
+      var fl = quoteForwardLinks(q);
+      acts += '<a class="btnlink" href="' + esc(fl.sms) + '">Text quote</a><a class="btnlink" href="' + esc(fl.mail) + '">Email quote</a>';
+      acts += '<button class="ghost small" data-qact="del" data-q="' + q.id + '">Delete</button>';
+    }
+    return '<div class="card"><h3>' + esc(q.title) + ' · ' + money(q.amount) + '</h3>' +
+      '<div class="muted">' + esc(custName(q.customer_id)) + ' · ' + esc(q.status) + ' · ' + new Date(q.created_at).toLocaleDateString('en-US') + '</div>' +
+      (q.details ? '<div class="muted">' + esc(q.details) + '</div>' : '') +
+      (isPlanQuote(q) ? '<div class="muted">' + esc(quotePlanLine(q)) + '</div>' : '') +
+      (acts ? '<div class="rowbtns">' + acts + '</div>' : '') + '</div>';
+  }).join('');
+  Array.prototype.forEach.call(listEl.querySelectorAll('[data-qact]'), function(btn){
+    btn.addEventListener('click', function(){
+      var q = list.filter(function(x){ return x.id === btn.getAttribute('data-q'); })[0];
+      if(q) quoteAction(q, btn.getAttribute('data-qact'));
     });
   });
 }
+function renderQuotes(){
+  sb.from('quotes').select('*').eq('business_id', me.business_id).order('created_at', { ascending: false }).then(function(r){
+    if(r.error){ $('quotes-list').innerHTML = '<div class="card"><p class="muted">Could not load quotes (offline?).</p></div>'; return; }
+    quotesListCache = r.data || [];
+    buildQuoteTechFilter();
+    drawQuotesList();
+  });
+}
+$('quotes-search').addEventListener('input', drawQuotesList);
+$('quotes-status-filter').addEventListener('change', drawQuotesList);
+$('quotes-tech-filter').addEventListener('change', drawQuotesList);
 function quoteAction(q, act){
   showOk('quotes-ok', '');
   if(act === 'edit'){ fillQuoteForm(q); return; }
   if(act === 'send'){ sb.from('quotes').update({ status: 'sent' }).eq('id', q.id).then(renderQuotes); return; }
   if(act === 'decline'){
     sb.from('quotes').update({ status: 'declined' }).eq('id', q.id).then(function(){
-      if(q.status === 'approved' && q.is_regular_service) clearQuotePlan(q).then(renderQuotes);
+      if(q.status === 'approved' && isPlanQuote(q)) clearQuotePlan(q).then(renderQuotes);
       else renderQuotes();
     });
     return;
   }
   if(act === 'unapprove'){
     sb.from('quotes').update({ status: 'draft' }).eq('id', q.id).then(function(){
-      if(q.is_regular_service) clearQuotePlan(q).then(renderQuotes);
+      if(isPlanQuote(q)) clearQuotePlan(q).then(renderQuotes);
       else renderQuotes();
     });
     return;
   }
   if(act === 'del'){
-    if(q.status === 'approved' && q.is_regular_service){
+    if(q.status === 'approved' && isPlanQuote(q)){
       clearQuotePlan(q).then(function(){ sb.from('quotes').delete().eq('id', q.id).then(renderQuotes); });
     } else {
       sb.from('quotes').delete().eq('id', q.id).then(renderQuotes);
@@ -2074,8 +2155,9 @@ function quoteAction(q, act){
     }).then(function(r){
       if(r.error) return;
       sb.from('quotes').update({ status: 'approved' }).eq('id', q.id).then(function(){
-        // Phase 17: approval activates a regular-service plan.
-        if(q.is_regular_service) applyQuotePlan(q).then(renderQuotes);
+        // Phase 17/18: approval activates the quote's service
+        // plan when it has one (technician + service day).
+        if(isPlanQuote(q)) applyQuotePlan(q).then(renderQuotes);
         else renderQuotes();
       });
     });
@@ -2086,18 +2168,15 @@ $('btn-quote-save').addEventListener('click', function(){
   var title = $('qf-title').value.trim();
   if(!$('qf-customer').value){ showErr('qf-err','Add a customer first.'); return; }
   if(!title){ showErr('qf-err','Title is required.'); return; }
-  var regular = $('qf-regular').checked;
-  var row = {
+  // Phase 18: no switch — the plan columns derive from the
+  // technician + service day actually chosen (quotePlanFields).
+  var plan = quotePlanFields($('qf-tech').value || null, $('qf-day').value || null,
+    $('qf-freq').value, $('qf-start').value, $('qf-end').value);
+  var row = Object.assign({
     business_id: me.business_id, customer_id: $('qf-customer').value, title: title,
-    details: $('qf-details').value.trim() || null, amount: numOr('qf-amount', 0),
-    is_regular_service: regular,
-    technician_id: regular ? ($('qf-tech').value || null) : null,
-    service_day: regular ? $('qf-day').value : null,
-    frequency: regular ? $('qf-freq').value : null,
-    service_start: regular ? ($('qf-start').value || null) : null,
-    service_end: regular ? ($('qf-end').value || null) : null
-  };
-  if(regular && row.service_start && row.service_end && row.service_end < row.service_start){
+    details: $('qf-details').value.trim() || null, amount: numOr('qf-amount', 0)
+  }, plan);
+  if(isPlanQuote(row) && row.service_start && row.service_end && row.service_end < row.service_start){
     showErr('qf-err','The end date is before the start date.'); return;
   }
   if(editingQuoteId){
@@ -2109,10 +2188,10 @@ $('btn-quote-save').addEventListener('click', function(){
       // A quote moved to a different customer while approved
       // leaves its plan behind on the old pool — clear that
       // first, then apply (or clear) on the new one.
-      var pre = (prev && prev.status === 'approved' && prev.is_regular_service && prev.customer_id !== saved.customer_id)
+      var pre = (prev && prev.status === 'approved' && isPlanQuote(prev) && prev.customer_id !== saved.customer_id)
         ? clearQuotePlan(prev) : Promise.resolve();
       pre.then(function(){
-        if(saved.status === 'approved' && saved.is_regular_service) applyQuotePlan(saved).then(finish);
+        if(saved.status === 'approved' && isPlanQuote(saved)) applyQuotePlan(saved).then(finish);
         else if(saved.status === 'approved') clearQuotePlan(saved).then(finish);
         else finish();
       });
@@ -3379,6 +3458,111 @@ function serviceItemFor(c, completedKeys, now){
     chip: kind === 'due' ? 'Due today' : 'Overdue', chipWarn: true
   };
 }
+/* ---------------- Phase 18: per-quote service reminders ----
+   A technician picks, per assigned recurring service, how early
+   its reminder appears in their Notifications (Settings → "My
+   service reminders"). Prefs live in quote_notify_prefs, keyed
+   by (quote_id, profile_id = the assigned membership); lead_days
+   -1 means Off, and NO row means the default: 1 day before. */
+function myMembershipIds(){ return memberships.map(function(m){ return m.id; }); }
+// The caller's effective lead for a quote: the saved pref, or
+// the 1-day default when no pref row exists. Pure.
+function quoteLeadFor(prefs, quoteId){
+  return (prefs && Object.prototype.hasOwnProperty.call(prefs, quoteId)) ? prefs[quoteId] : 1;
+}
+// The upsert payload for a pref change. Pure.
+function quotePrefRow(quoteId, profileId, leadDays){
+  return { quote_id: quoteId, profile_id: profileId, lead_days: leadDays, updated_at: new Date().toISOString() };
+}
+var quoteReminderCache = { quotes: [], prefs: {} };
+// The caller's approved quotes (assigned to any of their
+// memberships, in this business) plus their pref rows. A missing
+// prefs table (the Phase 18 migration not applied yet) degrades
+// to all-defaults instead of breaking the feed.
+function loadQuoteReminderData(){
+  if(!me || !memberships.length) return Promise.resolve({ quotes: [], prefs: {} });
+  var ids = myMembershipIds();
+  return Promise.all([
+    sb.from('quotes').select('*').eq('business_id', me.business_id).eq('status', 'approved').in('technician_id', ids)
+      .then(function(r){ return r.data || []; }, function(){ return []; }),
+    sb.from('quote_notify_prefs').select('*').in('profile_id', ids)
+      .then(function(r){ return r.data || []; }, function(){ return []; })
+  ]).then(function(res){
+    var prefs = {};
+    res[1].forEach(function(p){ prefs[p.quote_id] = p.lead_days; });
+    quoteReminderCache = { quotes: res[0], prefs: prefs };
+    return quoteReminderCache;
+  });
+}
+// Pure: the 'upcoming' feed item for one assigned plan quote, or
+// null. lead < 0 (Off) suppresses; the item appears once the
+// next occurrence is within `lead` days and that occurrence is
+// not already covered by a completed visit ([O, O+6] window —
+// the serviceItemFor rule). completedKeys are the customer's
+// completed-visit local date keys.
+function quoteReminderItem(q, c, lead, completedKeys, now){
+  if(lead == null) lead = 1;
+  if(lead < 0) return null;
+  if(!q || !c || c.service_quote_id !== q.id) return null;
+  var occ = serviceDueInfo(c, now).nextDue;
+  if(!occ) return null;
+  var daysUntil = Math.round((dayStartOf(occ) - dayStartOf(now || new Date())) / 86400000);
+  if(daysUntil < 0 || daysUntil > lead) return null;
+  var occKey = dateKeyOf(occ);
+  var endKey = dateKeyOf(addDaysTo(occ, 6));
+  var covered = (completedKeys || []).some(function(k){ return k >= occKey && k <= endKey; });
+  if(covered) return null;
+  var rel = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : 'in ' + daysUntil + ' days';
+  return {
+    id: 'quote-notify|' + q.id + '|' + occKey,
+    customerId: c.id, customer: c, kind: 'upcoming', time: occ.getTime(), occKey: occKey,
+    line1: 'Upcoming service',
+    line2: 'Due ' + fmtServiceDate(occKey) + ' (' + rel + ')',
+    chip: 'Upcoming', chipWarn: false
+  };
+}
+function planSummaryOf(c){
+  return (c.service_day ? c.service_day + 's' : 'No set day') + ' · ' + freqLabel(c.service_frequency);
+}
+var REMINDER_LEAD_OPTIONS = [[-1, 'Off'], [0, 'Same day'], [1, '1 day before'], [2, '2 days before'], [3, '3 days before'], [7, '1 week before']];
+function renderQuoteReminders(){
+  var listEl = $('reminders-list');
+  if(!listEl || !me) return;
+  showErr('reminders-err', '');
+  loadCustomersCache().then(loadQuoteReminderData).then(function(data){
+    var rows = [];
+    data.quotes.forEach(function(q){
+      var c = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
+      if(c && c.service_quote_id === q.id) rows.push({ q: q, c: c });
+    });
+    if(!rows.length){
+      listEl.innerHTML = '<p class="muted">No recurring services are assigned to you right now. When an approved quote puts a pool on your route, its reminder can be set here.</p>';
+      return;
+    }
+    listEl.innerHTML = rows.map(function(rw){
+      var lead = quoteLeadFor(data.prefs, rw.q.id);
+      var info = serviceDueInfo(rw.c, new Date());
+      var nextTxt = info.nextDue ? 'Next: ' + fmtServiceDate(dateKeyOf(info.nextDue)) : 'No upcoming service in its dates';
+      var opts = REMINDER_LEAD_OPTIONS.map(function(o){
+        return '<option value="' + o[0] + '"' + (lead === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+      }).join('');
+      return '<div class="stepitem"><span style="flex:1">' + esc(rw.c.name) +
+        '<div class="muted">' + esc(planSummaryOf(rw.c)) + ' · ' + esc(nextTxt) + '</div></span>' +
+        '<select data-qrem="' + rw.q.id + '" data-qrem-prof="' + rw.q.technician_id + '">' + opts + '</select></div>';
+    }).join('');
+    Array.prototype.forEach.call(listEl.querySelectorAll('[data-qrem]'), function(sel){
+      sel.addEventListener('change', function(){
+        var row = quotePrefRow(sel.getAttribute('data-qrem'), sel.getAttribute('data-qrem-prof'), Number(sel.value));
+        sb.from('quote_notify_prefs').upsert(row, { onConflict: 'quote_id,profile_id' }).then(function(r){
+          if(r.error){ showErr('reminders-err', r.error.message); return; }
+          quoteReminderCache.prefs[row.quote_id] = row.lead_days;
+          showOk('reminders-ok', 'Reminder saved.');
+          refreshNotifications();
+        });
+      });
+    });
+  });
+}
 function refreshNotifications(){
   if(!me) return Promise.resolve();
   var visible = customersCache.filter(function(c){ return c.active !== false && canUseDashboard(c); });
@@ -3404,7 +3588,7 @@ function refreshNotifications(){
   // visitLookbackDays).
   var start = new Date(); start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - visitLookbackDays([customersCache]));
-  var finish = function(visits){
+  var finish = function(visits, reminderData){
     var byCust = {};
     (visits || []).forEach(function(v){
       if(!v.finished_at) return; // completed = check-out finished (route view's rule)
@@ -3417,15 +3601,31 @@ function refreshNotifications(){
       var it = serviceItemFor(c, byCust[c.id] || [], now);
       if(it) items.push(it);
     });
+    // Phase 18: upcoming-service reminders for the caller's own
+    // assigned plan quotes, each at its chosen lead time. When
+    // the pool already has a due/overdue item for the same
+    // occurrence, that item wins — one entry per pool per date.
+    var serviceKeys = {};
+    items.forEach(function(it){
+      if(it.kind === 'due' || it.kind === 'overdue') serviceKeys[it.customerId + '|' + dateKeyOf(new Date(it.time))] = true;
+    });
+    ((reminderData && reminderData.quotes) || []).forEach(function(q){
+      var c = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
+      var it = quoteReminderItem(q, c, quoteLeadFor(reminderData.prefs, q.id), byCust[q.customer_id] || [], now);
+      if(it && !serviceKeys[it.customerId + '|' + it.occKey]) items.push(it);
+    });
     items.sort(function(a, b){ return b.time - a.time; });
     notifFeed = items;
     notifFeedBuilt = true;
     updateNotifBadge();
     if(!$('tab-notifications').classList.contains('hidden')) drawNotifFeed();
   };
-  return sb.from('visits').select('customer_id, started_at, finished_at')
-    .eq('business_id', me.business_id).gte('started_at', start.toISOString())
-    .then(function(r){ finish(r.data || []); }, function(){ finish([]); });
+  return Promise.all([
+    sb.from('visits').select('customer_id, started_at, finished_at')
+      .eq('business_id', me.business_id).gte('started_at', start.toISOString())
+      .then(function(r){ return r.data || []; }, function(){ return []; }),
+    loadQuoteReminderData()
+  ]).then(function(res){ finish(res[0], res[1]); });
 }
 function drawNotifFeed(){
   var el = $('notif-feed');

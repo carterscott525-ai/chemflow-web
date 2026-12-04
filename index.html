@@ -323,25 +323,23 @@
           <label>Title</label><input id="qf-title" type="text" placeholder="e.g. Pump replacement">
           <label>Amount ($)</label><input id="qf-amount" type="number" step="0.01" inputmode="decimal">
           <label>Details (optional)</label><textarea id="qf-details" placeholder="What's included…"></textarea>
-          <label class="checkrow"><input type="checkbox" id="qf-regular"><span>Regular service — assign a technician &amp; schedule</span></label>
-          <div id="qf-plan" class="hidden">
-            <label>Technician</label><select id="qf-tech"></select>
-            <div class="grid2">
-              <div><label>Service day</label><select id="qf-day">
-                <option>Monday</option><option>Tuesday</option><option>Wednesday</option>
-                <option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option>
-              </select></div>
-              <div><label>Frequency</label><select id="qf-freq">
-                <option value="weekly">Weekly</option>
-                <option value="biweekly">Every 2 weeks</option>
-                <option value="monthly">Monthly</option>
-              </select></div>
-            </div>
-            <div class="grid2">
-              <div><label>Start date</label><input id="qf-start" type="date"></div>
-              <div><label>End date (optional)</label><input id="qf-end" type="date"></div>
-            </div>
-            <p class="muted">Approving this quote puts the pool on that technician's route on the service day, following the frequency and dates above.</p>
+          <h4 style="margin:14px 0 4px">Service plan (optional)</h4>
+          <p class="muted">Assign a technician and a service day to make this quote a recurring service plan. Approving it puts the pool on that technician's route on the service day, following the frequency and dates below.</p>
+          <label>Technician</label><select id="qf-tech"></select>
+          <div class="grid2">
+            <div><label>Service day</label><select id="qf-day">
+              <option>Monday</option><option>Tuesday</option><option>Wednesday</option>
+              <option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option>
+            </select></div>
+            <div><label>Frequency</label><select id="qf-freq">
+              <option value="weekly">Weekly</option>
+              <option value="biweekly">Every 2 weeks</option>
+              <option value="monthly">Monthly</option>
+            </select></div>
+          </div>
+          <div class="grid2">
+            <div><label>Start date</label><input id="qf-start" type="date"></div>
+            <div><label>End date (optional)</label><input id="qf-end" type="date"></div>
           </div>
           <div class="rowbtns">
             <button class="primary" id="btn-quote-save">Save quote</button>
@@ -349,6 +347,23 @@
           </div>
         </div>
         <div class="ok" id="quotes-ok"></div>
+        <div class="card" id="quotes-filter-card">
+          <label>Search quotes</label>
+          <input id="quotes-search" type="search" placeholder="Search title, details, or customer…">
+          <div class="grid2">
+            <div><label>Status</label><select id="quotes-status-filter">
+              <option value="">All statuses</option>
+              <option value="draft">Draft</option>
+              <option value="sent">Sent</option>
+              <option value="approved">Approved</option>
+              <option value="declined">Declined</option>
+            </select></div>
+            <div><label>Technician</label><select id="quotes-tech-filter">
+              <option value="">All technicians</option>
+              <option value="none">Unassigned</option>
+            </select></div>
+          </div>
+        </div>
         <div id="quotes-list"></div>
       </div>
 
@@ -523,7 +538,14 @@
     <!-- SETTINGS -->
     <div id="tab-settings" class="hidden">
       <h2 class="viewtitle">Settings</h2>
-      <div class="card">
+      <div class="card" id="reminders-card">
+        <h3>My service reminders</h3>
+        <p class="muted">For each recurring service assigned to you, choose how early its reminder appears in your Notifications. The default is 1 day before.</p>
+        <div id="reminders-list"></div>
+        <div class="err" id="reminders-err"></div>
+        <div class="ok" id="reminders-ok"></div>
+      </div>
+      <div class="card owner-card">
         <h3>Checklist template — Standard Visit</h3>
         <div id="steps-list"></div>
         <div class="stepitem">
@@ -533,7 +555,7 @@
         <button class="primary" id="btn-steps-save">Save checklist</button>
         <div class="ok" id="steps-ok"></div>
       </div>
-      <div class="card">
+      <div class="card owner-card">
         <h3>Business defaults</h3>
         <p class="muted">Pre-filled for new customers. Existing customers keep their own limits.</p>
         <div class="grid2">
@@ -545,7 +567,7 @@
         <button class="primary" id="btn-defaults-save">Save defaults</button>
         <div class="ok" id="sd-ok"></div>
       </div>
-      <div class="card">
+      <div class="card owner-card">
         <h3>Service types</h3>
         <div id="types-list"></div>
         <div class="stepitem">
@@ -570,7 +592,7 @@
         </select>
         <button class="primary" id="btn-dev-add">Register device</button>
       </div>
-      <div class="card">
+      <div class="card owner-card">
         <h3>Coverage approvals</h3>
         <p class="muted">When a tech accepts a coverage request, who approves it before the stop moves to their route?</p>
         <label class="checkrow"><input type="radio" name="cov-auto" value="manual" checked><span>Approve each request myself</span></label>
