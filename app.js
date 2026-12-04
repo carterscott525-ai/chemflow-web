@@ -261,6 +261,30 @@ function appEntryDecision(state){
 }
 function shouldSuppressAppEntry(state){ return appEntryDecision(state) !== 'allow'; }
 /* End of Phase 16 pure auth-link helpers */
+/* Phase 19 helpers: prefill the reset card's email from the recovery
+   session so the user only has to type the new password. applyResetEmail
+   is the pure core (dependency-free for the harness): it fills the field
+   and locks it read-only only when the user actually carries an email;
+   a null user or a missing email leaves the field exactly as it was. */
+function applyResetEmail(input, user){
+  if(!input) return false;
+  var email = (user && user.email) ? String(user.email) : '';
+  if(!email) return false;
+  input.value = email;
+  input.readOnly = true;
+  return true;
+}
+function prefillResetEmail(auth, input){
+  var el = input || $('reset-email');
+  if(!el || el.value) return Promise.resolve(false);
+  var a = auth || sb.auth;
+  if(!a || typeof a.getUser !== 'function') return Promise.resolve(false);
+  return a.getUser().then(function(r){
+    var user = (r && r.data) ? r.data.user : null;
+    return applyResetEmail(el, user);
+  }, function(){ return false; });
+}
+/* End of Phase 19 helpers */
 var initialAuthDecision = authHashDecision(initialAuthHash);
 var recoveryMode = initialAuthDecision.action === 'recovery';
 var authLinkBlocked = initialAuthDecision.action === 'error';
@@ -275,6 +299,9 @@ function showResetCard(){
   $('auth-card').classList.add('hidden');
   $('reset-card').classList.remove('hidden');
   window.scrollTo(0, 0);
+  // Phase 19: fill the account email in the background (never delays
+  // the card; a failed lookup just leaves the field as it was).
+  prefillResetEmail();
 }
 function enterRecoveryMode(){
   recoveryMode = true;
@@ -318,6 +345,7 @@ function leaveRecoveryToSignIn(message){
   var done = function(){
     leavingRecovery = false;
     $('reset-password').value = '';
+    $('reset-email').value = '';
     showSignInCard(message);
   };
   sb.auth.signOut().then(done, done);
