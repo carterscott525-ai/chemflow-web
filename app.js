@@ -28,6 +28,8 @@ var profilesMap = {};   // id -> profile
 var template = null;    // checklist template row
 var ci = null;          // active check-in state
 var editingCustomerId = null;
+var editingQuoteId = null;    // Phase 17: quote the Office form is editing
+var editingQuote = null;      // Phase 17: that quote's row as loaded (pre-edit)
 var coverageRequests = [];    // Phase 7: coverage_requests rows for my business
 var coverageCandidates = [];  // Phase 7: coverage_candidates rows for those requests
 var covCustomers = {};        // Phase 7: id -> customer (names for the Coverage view)
@@ -583,6 +585,7 @@ function applyCoverageAssignments(customers, reqs){
     var cust = byId[req.customer_id];
     if(!cust) return;
     cust._routeTechId = req.accepted_by;
+    cust._coverageToday = true; // Phase 17: an approved coverage stop is on the route even off-schedule
     cust._coveringFor = req.accepted_by !== req.requester_id ? profName(req.requester_id) : null;
   });
   return customers;
@@ -610,13 +613,21 @@ function applyCoverageToRoute(customers){
 // today's overrides -> one tech's route. Added stops are full customer
 // rows (every field check-in needs rides along; finishRenderRoute
 // adds _bodyId exactly as it does for scheduled stops).
-function buildRouteForTech(customers, overrides, techId, dayName){
+// Phase 17: "scheduled" is the occurrence test (serviceDueInfo), not
+// a bare weekday match — a biweekly pool is scheduled only on its
+// on-weeks, a monthly pool only on its Nth weekday. For an unplanned
+// customer the test reduces to exactly the old weekday match. A
+// customer reaches a route only when scheduled today, carried by an
+// approved coverage request, or placed by a route override — the
+// same three doors as before (the renderRoute base query loads the
+// weekday superset; coverage/override fetches add the rest).
+function buildRouteForTech(customers, overrides, techId, dayName, now){
   var byCust = {};
   (overrides || []).forEach(function(o){ byCust[o.customer_id] = o; });
   var out = [];
   (customers || []).forEach(function(c){
     var x = Object.assign({}, c);
-    var scheduled = x.service_day === dayName;
+    var scheduled = isServiceOccurrence(x, now || new Date());
     var baseTech = x._routeTechId || x.technician_id || null;
     var o = byCust[x.id] || null;
     x._scheduledToday = scheduled;
@@ -631,6 +642,7 @@ function buildRouteForTech(customers, overrides, techId, dayName){
       x._addedToday = !scheduled && !!o.technician_id;
       x._movedToday = scheduled && !!o.technician_id && o.technician_id !== baseTech;
     }
+    if(!scheduled && !o && !x._coverageToday) return;
     if(x._effectiveTechId === techId) out.push(x);
   });
   return out.sort(function(a, b){ return String(a.name || '').localeCompare(String(b.name || '')); });
@@ -705,7 +717,7 @@ function finishRenderRoute(customers, bounds){
           .in('customer_id', ids)
         .then(function(v){ return v.data || []; })
       : Promise.resolve([]);
-    var keysP = loadCompletedVisitKeys(); // Phase 14: feeds customerStatus for rows + pins
+    var keysP = loadCompletedVisitKeys(customers); // Phase 14: feeds customerStatus for rows + pins
     return Promise.all([visitedP, lastP, bodyP, keysP]).then(function(res){
       var bodyByCust = {};
       res[2].forEach(function(b){ if(!bodyByCust[b.customer_id]) bodyByCust[b.customer_id] = b.id; });
@@ -911,8 +923,21 @@ function removeRouteStop(cust){
 // Completed-visit date keys per customer (the Phase 10 rule's input:
 // a visit counts when finished_at is set). Shared by the Phase 14
 // directory and route/map status.
-function loadCompletedVisitKeys(){
-  var start = new Date(); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - 6);
+// Phase 17: the lookback is 6 days for weekly pools (their due date
+// is never older), but a planned pool's current occurrence can be
+// ~5 weeks back (monthly), and its covering visit sits in
+// [D, D+6] — so when any known customer carries a plan, the window
+// widens to 45 days. Extra older keys are inert for weekly pools:
+// the weekly rule only reads keys inside its own [D, D+6] window.
+function visitLookbackDays(lists){
+  var planned = (lists || []).some(function(list){
+    return (list || []).some(function(c){ return hasServicePlan(c); });
+  });
+  return planned ? 45 : 6;
+}
+function loadCompletedVisitKeys(extraList){
+  var start = new Date(); start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - visitLookbackDays([customersCache, extraList]));
   return sb.from('visits').select('customer_id, started_at, finished_at')
     .eq('business_id', me.business_id).gte('started_at', start.toISOString())
     .then(function(r){
@@ -1341,7 +1366,7 @@ window.addEventListener('online', flushQueue);
    view used to run — the Phase 9 probe sweep and the Phase 10
    notifications rebuild — so both still fire at sign-in (enterApp
    reaches here through renderRoute) and on every Routes render. */
-var STATUS_HEX = { red: '#c0392b', amber: '#b7791f', green: '#1e7d46', grey: '#7a8a91' };
+var STATUS_HEX = { red: '#c0392b', amber: '#b7791f', green: '#1e7d46', grey: '#7a8a91', blue: '#2f6db3' };
 var dirRows = []; // latest buildDirectoryRows output; the directory search filters this
 
 // One status language for every surface (Routes stop rows, the
@@ -1354,6 +1379,16 @@ function customerStatus(c, completedKeys, now){
   var keys = completedKeys || [];
   var start = new Date(now); start.setHours(0, 0, 0, 0);
   if(keys.indexOf(dateKeyOf(start)) >= 0) return { key: 'done', color: 'green', label: 'Serviced today' };
+  // Phase 17: a planned pool outside its timeframe gets its own
+  // states instead of falling through to the weekly labels.
+  if(hasServicePlan(c)){
+    var pinfo = serviceDueInfo(c, now);
+    if(pinfo.state === 'before'){
+      var first = pinfo.nextDue || (c.service_start ? parseDateOnly(c.service_start) : null);
+      return { key: 'scheduled', color: 'blue', label: 'Starts ' + (first ? fmtServiceDate(dateKeyOf(first)) : '') };
+    }
+    if(pinfo.state === 'ended') return { key: 'ended', color: 'grey', label: 'Service ended' };
+  }
   var it = serviceItemFor(c, keys, now);
   if(it && it.kind === 'overdue'){
     var days = Math.round((start.getTime() - it.time) / 86400000);
@@ -1388,7 +1423,7 @@ function buildDirectoryRows(list, keysByCust, now){
     }
     var nextIn = nextDueInDays(c, now);
     if(nextIn === 0 && st.key !== 'due') nextIn = 7;
-    var rank = st.key === 'overdue' ? 0 : st.key === 'due' ? 1 : st.key === 'unscheduled' ? 3 : 2;
+    var rank = st.key === 'overdue' ? 0 : st.key === 'due' ? 1 : (st.key === 'unscheduled' || st.key === 'ended') ? 3 : 2;
     return { c: c, st: st, rank: rank, daysOverdue: daysOverdue, nextIn: nextIn == null ? 99 : nextIn };
   });
   rows.sort(function(a, b){
@@ -1417,7 +1452,7 @@ function renderDirectory(){
     // sees only pools assigned to them (canUseDashboard — the same
     // rule the Notifications feed and the dose panel use).
     var visible = list.filter(function(c){ return canUseDashboard(c); });
-    return loadCompletedVisitKeys().then(function(keysByCust){
+    return loadCompletedVisitKeys(list).then(function(keysByCust){
       dirRows = buildDirectoryRows(visible, keysByCust, new Date());
       drawDirectoryList();
       refreshProbeAlerts(list);
@@ -1809,6 +1844,16 @@ function fillOfficeForms(){
     var p = profilesMap[id];
     return '<option value="' + id + '">' + esc(p.name || p.email) + ' (' + p.role + ')</option>';
   }).join('');
+  // Phase 17: the quote form's Regular service technician picker —
+  // same roster source as the job form's; an in-progress edit keeps
+  // its selection across Office re-renders (the cf-tech pattern).
+  var qfTech = $('qf-tech'), prevQfTech = qfTech.value;
+  qfTech.innerHTML = '<option value="">Unassigned</option>' + Object.keys(profilesMap).map(function(id){
+    var p = profilesMap[id];
+    return '<option value="' + id + '">' + esc(p.name || p.email) + ' (' + p.role + ')</option>';
+  }).join('');
+  if(prevQfTech && profilesMap[prevQfTech]) qfTech.value = prevQfTech;
+  if(!$('qf-start').value && !editingQuoteId) $('qf-start').value = dateKey();
   var types = (business && business.settings && business.settings.service_types) || [];
   $('jf-types').innerHTML = types.map(function(t){ return '<option value="' + esc(t) + '">'; }).join('');
   var isOwner = me.role === 'owner';
@@ -1840,6 +1885,130 @@ Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), 
 });
 
 /* ----- quotes ----- */
+/* Phase 17: a quote can be a REGULAR SERVICE plan — technician,
+   service day, frequency, start/end dates. The employer forwards
+   it by text/email (device share links, below), then approves it
+   MANUALLY here; approval writes the plan through to the customer
+   (applyQuotePlan), whose route and due math then follow it.
+   Quotes are fully editable: Edit loads the same form, prefilled,
+   and saving an approved plan quote re-applies its plan. */
+function freqLabel(f){
+  return f === 'biweekly' ? 'every 2 weeks' : f === 'monthly' ? 'monthly' : 'weekly';
+}
+// One-line plan description, shared by the quote card and the
+// forwarded summary. Pure apart from the roster lookup.
+function quotePlanLine(q){
+  if(!q || !q.is_regular_service) return '';
+  var line = 'Regular service: ' + freqLabel(q.frequency) + ' on ' + (q.service_day || '') + 's, assigned to ' + techNameOf(q.technician_id);
+  if(q.service_start) line += ', starting ' + fmtDateOnly(q.service_start);
+  if(q.service_end) line += ', through ' + fmtDateOnly(q.service_end);
+  return line;
+}
+function planAppliedLine(q){
+  return custName(q.customer_id) + ' is now on ' + techNameOf(q.technician_id) + "'s " + (q.service_day || '') + ' route, ' + freqLabel(q.frequency) + '.';
+}
+// The forwarded quote text. Quotes carry a single amount (no
+// line-item rows in the schema), so the summary lists the quote
+// itself with its price and the same figure as the total.
+// Forwarding uses device share links ONLY (sms:/mailto:) — the
+// employer's own messaging/mail app does the sending; there is
+// no backend send.
+function quoteSummary(q){
+  var cust = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
+  var lines = ['Quote from ' + (business ? business.name : 'ChemFlow')];
+  lines.push('For: ' + (cust ? cust.name : 'Customer'));
+  lines.push(q.title + ' — ' + money(q.amount));
+  if(q.details) lines.push(q.details);
+  lines.push('Total: ' + money(q.amount));
+  var plan = quotePlanLine(q);
+  if(plan) lines.push(plan);
+  var link = cust ? shareUrl(cust) : '';
+  if(link) lines.push('Your pool dashboard: ' + link);
+  return lines.join('\n');
+}
+function quoteForwardLinks(q){
+  var cust = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
+  var body = quoteSummary(q);
+  return {
+    sms: 'sms:?&body=' + encodeURIComponent(body),
+    mail: 'mailto:' + (cust && cust.email ? cust.email : '') +
+      '?subject=' + encodeURIComponent('Your ChemFlow quote from ' + (business ? business.name : 'ChemFlow')) +
+      '&body=' + encodeURIComponent(body)
+  };
+}
+// Approval write-through: the plan lands on the customer —
+// assignment (technician + service day) plus the plan fields the
+// route builder and due math read. customersCache is patched in
+// step so Routes/Directory reflect it without a reload.
+function applyQuotePlan(q){
+  var patch = {
+    technician_id: q.technician_id || null,
+    service_day: q.service_day || null,
+    service_frequency: q.frequency || 'weekly',
+    service_start: q.service_start || null,
+    service_end: q.service_end || null,
+    service_quote_id: q.id
+  };
+  return sb.from('customers').update(patch).eq('id', q.customer_id).then(function(r){
+    if(r.error) return;
+    var c = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
+    if(c) Object.assign(c, patch);
+    showOk('quotes-ok', planAppliedLine(q));
+  });
+}
+// Un-approving / declining / deleting the applied quote clears
+// the plan fields but leaves the plain assignment (technician +
+// service day) in place. The service_quote_id guard means a
+// quote only ever clears its OWN plan, never a newer quote's.
+function clearQuotePlan(q){
+  var patch = { service_quote_id: null, service_frequency: null, service_start: null, service_end: null };
+  return sb.from('customers').update(patch).eq('id', q.customer_id).eq('service_quote_id', q.id).then(function(r){
+    if(r.error) return;
+    var c = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
+    if(c && c.service_quote_id === q.id) Object.assign(c, patch);
+  });
+}
+function drawQuotePlan(){ $('qf-plan').classList.toggle('hidden', !$('qf-regular').checked); }
+$('qf-regular').addEventListener('change', drawQuotePlan);
+$('btn-quote-cancel').addEventListener('click', function(){ resetQuoteForm(); });
+function resetQuoteForm(){
+  editingQuoteId = null; editingQuote = null;
+  $('quote-form-title').textContent = 'New quote';
+  $('qf-title').value = ''; $('qf-details').value = ''; $('qf-amount').value = '';
+  $('qf-regular').checked = false;
+  $('qf-tech').value = ''; $('qf-day').value = 'Thursday'; $('qf-freq').value = 'weekly';
+  $('qf-start').value = dateKey(); $('qf-end').value = '';
+  drawQuotePlan();
+  $('btn-quote-cancel').classList.add('hidden');
+  showErr('qf-err', '');
+}
+function fillQuoteForm(q){
+  editingQuoteId = q.id; editingQuote = q;
+  $('quote-form-title').textContent = 'Edit quote';
+  $('qf-customer').value = q.customer_id;
+  $('qf-title').value = q.title || '';
+  $('qf-amount').value = q.amount != null ? q.amount : '';
+  $('qf-details').value = q.details || '';
+  $('qf-regular').checked = !!q.is_regular_service;
+  $('qf-tech').value = q.technician_id || '';
+  $('qf-day').value = q.service_day || 'Thursday';
+  $('qf-freq').value = q.frequency || 'weekly';
+  $('qf-start').value = q.service_start || '';
+  $('qf-end').value = q.service_end || '';
+  drawQuotePlan();
+  $('btn-quote-cancel').classList.remove('hidden');
+  showErr('qf-err', '');
+  $('quote-form-card').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+// Creating for a customer pre-fills the plan from their current
+// assignment, so the common case is two taps.
+$('qf-customer').addEventListener('change', function(){
+  if(editingQuoteId) return;
+  var c = customersCache.filter(function(x){ return x.id === $('qf-customer').value; })[0];
+  if(!c) return;
+  if(c.service_day) $('qf-day').value = c.service_day;
+  $('qf-tech').value = c.technician_id || '';
+});
 function renderQuotes(){
   sb.from('quotes').select('*').eq('business_id', me.business_id).order('created_at', { ascending: false }).then(function(r){
     var list = r.data || [];
@@ -1850,11 +2019,16 @@ function renderQuotes(){
       if(me.role === 'owner'){
         if(q.status === 'draft') acts += '<button class="ghost small" data-qact="send" data-q="' + q.id + '">Mark sent</button>';
         if(q.status === 'draft' || q.status === 'sent') acts += '<button class="ghost small" data-qact="approve" data-q="' + q.id + '">Approve → create job</button><button class="ghost small" data-qact="decline" data-q="' + q.id + '">Decline</button>';
+        if(q.status === 'approved') acts += '<button class="ghost small" data-qact="unapprove" data-q="' + q.id + '">Un-approve</button><button class="ghost small" data-qact="decline" data-q="' + q.id + '">Decline</button>';
+        acts += '<button class="ghost small" data-qact="edit" data-q="' + q.id + '">Edit</button>';
+        var fl = quoteForwardLinks(q);
+        acts += '<a class="btnlink" href="' + esc(fl.sms) + '">Text quote</a><a class="btnlink" href="' + esc(fl.mail) + '">Email quote</a>';
         acts += '<button class="ghost small" data-qact="del" data-q="' + q.id + '">Delete</button>';
       }
       return '<div class="card"><h3>' + esc(q.title) + ' · ' + money(q.amount) + '</h3>' +
         '<div class="muted">' + esc(custName(q.customer_id)) + ' · ' + esc(q.status) + ' · ' + new Date(q.created_at).toLocaleDateString('en-US') + '</div>' +
         (q.details ? '<div class="muted">' + esc(q.details) + '</div>' : '') +
+        (q.is_regular_service ? '<div class="muted">' + esc(quotePlanLine(q)) + '</div>' : '') +
         (acts ? '<div class="rowbtns">' + acts + '</div>' : '') + '</div>';
     }).join('');
     Array.prototype.forEach.call(document.querySelectorAll('[data-qact]'), function(btn){
@@ -1866,32 +2040,88 @@ function renderQuotes(){
   });
 }
 function quoteAction(q, act){
+  showOk('quotes-ok', '');
+  if(act === 'edit'){ fillQuoteForm(q); return; }
   if(act === 'send'){ sb.from('quotes').update({ status: 'sent' }).eq('id', q.id).then(renderQuotes); return; }
-  if(act === 'decline'){ sb.from('quotes').update({ status: 'declined' }).eq('id', q.id).then(renderQuotes); return; }
-  if(act === 'del'){ sb.from('quotes').delete().eq('id', q.id).then(renderQuotes); return; }
+  if(act === 'decline'){
+    sb.from('quotes').update({ status: 'declined' }).eq('id', q.id).then(function(){
+      if(q.status === 'approved' && q.is_regular_service) clearQuotePlan(q).then(renderQuotes);
+      else renderQuotes();
+    });
+    return;
+  }
+  if(act === 'unapprove'){
+    sb.from('quotes').update({ status: 'draft' }).eq('id', q.id).then(function(){
+      if(q.is_regular_service) clearQuotePlan(q).then(renderQuotes);
+      else renderQuotes();
+    });
+    return;
+  }
+  if(act === 'del'){
+    if(q.status === 'approved' && q.is_regular_service){
+      clearQuotePlan(q).then(function(){ sb.from('quotes').delete().eq('id', q.id).then(renderQuotes); });
+    } else {
+      sb.from('quotes').delete().eq('id', q.id).then(renderQuotes);
+    }
+    return;
+  }
   if(act === 'approve'){
     var cust = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
     sb.from('jobs').insert({
       business_id: me.business_id, customer_id: q.customer_id, quote_id: q.id,
       title: q.title, details: q.details, amount: q.amount,
-      technician_id: cust ? (cust.technician_id || null) : null, status: 'scheduled'
+      technician_id: q.technician_id || (cust ? (cust.technician_id || null) : null), status: 'scheduled'
     }).then(function(r){
       if(r.error) return;
-      sb.from('quotes').update({ status: 'approved' }).eq('id', q.id).then(renderQuotes);
+      sb.from('quotes').update({ status: 'approved' }).eq('id', q.id).then(function(){
+        // Phase 17: approval activates a regular-service plan.
+        if(q.is_regular_service) applyQuotePlan(q).then(renderQuotes);
+        else renderQuotes();
+      });
     });
   }
 }
 $('btn-quote-save').addEventListener('click', function(){
-  showErr('qf-err','');
+  showErr('qf-err',''); showOk('quotes-ok','');
   var title = $('qf-title').value.trim();
   if(!$('qf-customer').value){ showErr('qf-err','Add a customer first.'); return; }
   if(!title){ showErr('qf-err','Title is required.'); return; }
-  sb.from('quotes').insert({
+  var regular = $('qf-regular').checked;
+  var row = {
     business_id: me.business_id, customer_id: $('qf-customer').value, title: title,
-    details: $('qf-details').value.trim() || null, amount: numOr('qf-amount', 0), status: 'draft'
-  }).then(function(r){
+    details: $('qf-details').value.trim() || null, amount: numOr('qf-amount', 0),
+    is_regular_service: regular,
+    technician_id: regular ? ($('qf-tech').value || null) : null,
+    service_day: regular ? $('qf-day').value : null,
+    frequency: regular ? $('qf-freq').value : null,
+    service_start: regular ? ($('qf-start').value || null) : null,
+    service_end: regular ? ($('qf-end').value || null) : null
+  };
+  if(regular && row.service_start && row.service_end && row.service_end < row.service_start){
+    showErr('qf-err','The end date is before the start date.'); return;
+  }
+  if(editingQuoteId){
+    var prev = editingQuote;
+    sb.from('quotes').update(row).eq('id', editingQuoteId).select().single().then(function(r){
+      if(r.error){ showErr('qf-err', r.error.message); return; }
+      var saved = r.data;
+      var finish = function(){ resetQuoteForm(); renderQuotes(); };
+      // A quote moved to a different customer while approved
+      // leaves its plan behind on the old pool — clear that
+      // first, then apply (or clear) on the new one.
+      var pre = (prev && prev.status === 'approved' && prev.is_regular_service && prev.customer_id !== saved.customer_id)
+        ? clearQuotePlan(prev) : Promise.resolve();
+      pre.then(function(){
+        if(saved.status === 'approved' && saved.is_regular_service) applyQuotePlan(saved).then(finish);
+        else if(saved.status === 'approved') clearQuotePlan(saved).then(finish);
+        else finish();
+      });
+    });
+    return;
+  }
+  sb.from('quotes').insert(Object.assign({ status: 'draft' }, row)).then(function(r){
     if(r.error){ showErr('qf-err', r.error.message); return; }
-    $('qf-title').value = ''; $('qf-details').value = ''; $('qf-amount').value = '';
+    resetQuoteForm();
     renderQuotes();
   });
 });
@@ -2943,7 +3173,10 @@ function drawProbeAlerts(){
 //       rebuilds this feed. No second fetch path.
 //   (b) Service due / overdue — computed here from customers +
 //       visits. A pool's due date D is the most recent date
-//       ≤ today whose weekday is the customer's service_day; the
+//       ≤ today whose weekday is the customer's service_day
+//       (Phase 17: for a planned pool, D is the plan's current
+//       occurrence — frequency + timeframe aware, see
+//       serviceDueInfo); the
 //       pool is covered when a completed visit (finished_at set —
 //       the route view's rule in finishRenderRoute) started on a
 //       date in [D, D+6]. Uncovered: "Due for service today" when
@@ -2982,6 +3215,133 @@ function updateNotifBadge(){
   badge.textContent = n ? String(n) : '';
   badge.classList.toggle('hidden', !n);
 }
+/* ---------------- Phase 17: service plans (frequency + timeframe) ----
+   A regular-service quote, once approved, writes its plan onto the
+   customer: service_frequency ('weekly' | 'biweekly' | 'monthly';
+   null = weekly), service_start / service_end (date strings or
+   null = unbounded), service_quote_id. serviceDueInfo generalizes
+   the Phase 10 weekly rule over those fields. A customer with NO
+   plan fields reduces to the plain weekly rule everywhere below,
+   and serviceItemFor keeps its original code path for them.
+   All helpers are pure and work on local-midnight Dates. */
+function hasServicePlan(c){
+  return !!(c && (c.service_frequency || c.service_start || c.service_end || c.service_quote_id));
+}
+function dayStartOf(d){ var x = new Date(d); x.setHours(0, 0, 0, 0); return x; }
+function addDaysTo(d, n){ var x = new Date(d); x.setDate(x.getDate() + n); return x; }
+function firstWeekdayOnOrAfter(d, idx){
+  var x = dayStartOf(d);
+  x.setDate(x.getDate() + ((idx - x.getDay() + 7) % 7));
+  return x;
+}
+function weekOfMonthOf(d){ return Math.floor((d.getDate() - 1) / 7) + 1; }
+// The Nth occurrence of weekday idx in (year, month); when the
+// month has no Nth occurrence (N = 5, only four present), clamps
+// to the last one — a "5th Monday" plan falls on the last Monday
+// instead of skipping the month.
+function monthlyOccurrence(year, month, idx, n){
+  var firstDay = new Date(year, month, 1).getDay();
+  var day = 1 + ((idx - firstDay + 7) % 7) + (n - 1) * 7;
+  var daysInMonth = new Date(year, month + 1, 0).getDate();
+  if(day > daysInMonth) day -= 7;
+  return new Date(year, month, day);
+}
+// Anchor occurrence for a stepping plan. A plan with a start
+// anchors on its own first service weekday; an unanchored
+// biweekly plan anchors on a fixed epoch week (the week of
+// 1970-01-04, a Sunday) so its parity is stable across renders.
+function planAnchor(c, idx){
+  if(c.service_start) return firstWeekdayOnOrAfter(parseDateOnly(c.service_start), idx);
+  if((c.service_frequency || 'weekly') === 'biweekly') return firstWeekdayOnOrAfter(new Date(1970, 0, 4), idx);
+  return null;
+}
+// First occurrence of the plan's service weekday on/after `date`.
+// Monthly plans fall on the Nth occurrence of the weekday in each
+// month, N = week-of-month of (service_start, else refNow).
+function firstOccurrenceOnOrAfter(c, date, refNow){
+  var idx = WEEKDAY_NAMES.indexOf(c.service_day || '');
+  if(idx < 0) return null;
+  var freq = c.service_frequency || 'weekly';
+  var d = dayStartOf(date);
+  if(freq === 'monthly'){
+    var n = weekOfMonthOf(c.service_start ? parseDateOnly(c.service_start) : dayStartOf(refNow || new Date()));
+    var y = d.getFullYear(), m = d.getMonth();
+    for(var i = 0; i < 3; i++){
+      var occ = monthlyOccurrence(y, m, idx, n);
+      if(occ >= d) return occ;
+      m++; if(m > 11){ m = 0; y++; }
+    }
+    return null;
+  }
+  if(freq === 'biweekly'){
+    var anchor = planAnchor(c, idx);
+    if(d <= anchor) return anchor;
+    var steps = Math.ceil((d.getTime() - anchor.getTime()) / (14 * 86400000));
+    return addDaysTo(anchor, steps * 14);
+  }
+  return firstWeekdayOnOrAfter(d, idx);
+}
+// All occurrences in [from, to] (local dates), ascending.
+function serviceOccurrences(c, from, to, refNow){
+  var idx = WEEKDAY_NAMES.indexOf(c.service_day || '');
+  if(idx < 0) return [];
+  var freq = c.service_frequency || 'weekly';
+  var out = [];
+  if(freq === 'monthly'){
+    var n = weekOfMonthOf(c.service_start ? parseDateOnly(c.service_start) : dayStartOf(refNow || new Date()));
+    var y = from.getFullYear(), m = from.getMonth();
+    while(y < to.getFullYear() || (y === to.getFullYear() && m <= to.getMonth())){
+      var occ = monthlyOccurrence(y, m, idx, n);
+      if(occ >= from && occ <= to) out.push(occ);
+      m++; if(m > 11){ m = 0; y++; }
+    }
+    return out;
+  }
+  var step = freq === 'biweekly' ? 14 : 7;
+  var o = firstOccurrenceOnOrAfter(c, from, refNow);
+  while(o && o <= to){ out.push(o); o = addDaysTo(o, step); }
+  return out;
+}
+// The generalized due picture for one customer at `now`:
+//   state: 'unscheduled' (no usable service_day), 'before'
+//     (today < service_start), 'ended' (today > service_end),
+//     else 'active'. inWindow mirrors state === 'active'.
+//   currentDue: the most recent occurrence ≤ today inside
+//     [service_start, service_end], or null when none yet.
+//   nextDue: the first occurrence ≥ today inside the window
+//     (for 'before', the first occurrence on/after the start).
+function serviceDueInfo(c, now){
+  now = now || new Date();
+  var today = dayStartOf(now);
+  var idx = WEEKDAY_NAMES.indexOf((c && c.service_day) || '');
+  if(idx < 0) return { inWindow: false, nextDue: null, currentDue: null, state: 'unscheduled' };
+  var startD = c.service_start ? parseDateOnly(c.service_start) : null;
+  var endD = c.service_end ? parseDateOnly(c.service_end) : null;
+  var state = 'active';
+  if(startD && today < startD) state = 'before';
+  else if(endD && today > endD) state = 'ended';
+  var occ = serviceOccurrences(c, addDaysTo(today, -70), addDaysTo(today, 70), now);
+  var currentDue = null;
+  for(var i = 0; i < occ.length; i++){
+    var o = occ[i];
+    if(o > today) break;
+    if(startD && o < startD) continue;
+    if(endD && o > endD) continue;
+    currentDue = o;
+  }
+  var nextDue = null;
+  var cand = firstOccurrenceOnOrAfter(c, state === 'before' && startD ? startD : today, now);
+  if(cand && (!startD || cand >= startD) && (!endD || cand <= endD)) nextDue = cand;
+  return { inWindow: state === 'active', nextDue: nextDue, currentDue: currentDue, state: state };
+}
+// True when today is one of the customer's service occurrences
+// (the route-builder's scheduled test). For an unplanned weekly
+// customer this is exactly "service_day is today's weekday".
+function isServiceOccurrence(c, now){
+  var t = dayStartOf(now || new Date());
+  var info = serviceDueInfo(c, t);
+  return !!(info.currentDue && dateKeyOf(info.currentDue) === dateKeyOf(t));
+}
 // Pure due/overdue decision for one customer (exercised in Node):
 // completedKeys = local date keys (YYYY-MM-DD) of that customer's
 // completed visits. Returns the feed item, or null when the pool
@@ -2991,8 +3351,18 @@ function serviceItemFor(c, completedKeys, now){
   var idx = WEEKDAY_NAMES.indexOf(c.service_day || '');
   if(idx < 0) return null;
   var start = new Date(now); start.setHours(0, 0, 0, 0);
-  var due = new Date(start);
-  due.setDate(due.getDate() - ((due.getDay() - idx + 7) % 7));
+  var due;
+  if(hasServicePlan(c)){
+    // Phase 17: frequency + timeframe aware. No item before the
+    // plan starts or after it ends; the due date is the plan's
+    // current occurrence, covered by the same [D, D+6] window.
+    var info = serviceDueInfo(c, now);
+    if(!info.currentDue || info.state !== 'active') return null;
+    due = info.currentDue;
+  } else {
+    due = new Date(start);
+    due.setDate(due.getDate() - ((due.getDay() - idx + 7) % 7));
+  }
   var dueKey = dateKeyOf(due);
   var end = new Date(due); end.setDate(end.getDate() + 6);
   var endKey = dateKeyOf(end);
@@ -3028,8 +3398,12 @@ function refreshNotifications(){
     });
   });
   // Completed visits can only cover a due date from 6 days back
-  // (the oldest possible D), so one small window query serves all.
-  var start = new Date(); start.setHours(0, 0, 0, 0); start.setDate(start.getDate() - 6);
+  // (the oldest possible weekly D), so one small window query
+  // serves all — Phase 17 widens it when any pool carries a plan
+  // (a monthly due date can sit ~5 weeks back; see
+  // visitLookbackDays).
+  var start = new Date(); start.setHours(0, 0, 0, 0);
+  start.setDate(start.getDate() - visitLookbackDays([customersCache]));
   var finish = function(visits){
     var byCust = {};
     (visits || []).forEach(function(v){
@@ -3273,7 +3647,6 @@ function haversineKm(a, b){
   return 2 * R * Math.asin(Math.sqrt(s));
 }
 function computeCoverageCandidates(customer, serviceDate){
-  var weekday = new Date(serviceDate + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'long' });
   return sb.from('customers').select('*').eq('business_id', me.business_id).eq('active', true)
     .then(function(r){
       var all = r.data || [];
@@ -3287,7 +3660,13 @@ function computeCoverageCandidates(customer, serviceDate){
         }
         var jobs = others.map(function(p){
           var stops = all.filter(function(c){
-            return c.technician_id === p.id && c.service_day === weekday && c.id !== customer.id;
+            if(c.technician_id !== p.id || c.id === customer.id) return false;
+            // Phase 17: a candidate's stops that day are their
+            // service OCCURRENCES on that date (frequency- and
+            // timeframe-aware); for an unplanned weekly pool this
+            // reduces to the old service_day === weekday match.
+            var info = serviceDueInfo(c, new Date(serviceDate + 'T12:00:00'));
+            return !!(info.currentDue && dateKeyOf(info.currentDue) === serviceDate);
           });
           if(!stops.length) return Promise.resolve({ tech_id: p.id, distance_km: null });
           return Promise.all(stops.map(function(s){ return geocodeAddress(s.address); })).then(function(pts){
@@ -3749,7 +4128,7 @@ function loadMapPinData(payload){
               return m;
             }, function(){ return {}; })
         : Promise.resolve({});
-      return Promise.all([lastP, loadCompletedVisitKeys()]).then(function(res){
+      return Promise.all([lastP, loadCompletedVisitKeys(customers)]).then(function(res){
         var lastByCust = {};
         var keys = {};
         customers.forEach(function(c){

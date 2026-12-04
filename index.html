@@ -317,14 +317,38 @@
 
       <div id="office-quotes">
         <div class="card" id="quote-form-card">
-          <h3>New quote</h3>
+          <h3 id="quote-form-title">New quote</h3>
           <div class="err" id="qf-err"></div>
           <label>Customer</label><select id="qf-customer"></select>
           <label>Title</label><input id="qf-title" type="text" placeholder="e.g. Pump replacement">
           <label>Amount ($)</label><input id="qf-amount" type="number" step="0.01" inputmode="decimal">
           <label>Details (optional)</label><textarea id="qf-details" placeholder="What's included…"></textarea>
-          <button class="primary" id="btn-quote-save">Save quote</button>
+          <label class="checkrow"><input type="checkbox" id="qf-regular"><span>Regular service — assign a technician &amp; schedule</span></label>
+          <div id="qf-plan" class="hidden">
+            <label>Technician</label><select id="qf-tech"></select>
+            <div class="grid2">
+              <div><label>Service day</label><select id="qf-day">
+                <option>Monday</option><option>Tuesday</option><option>Wednesday</option>
+                <option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option>
+              </select></div>
+              <div><label>Frequency</label><select id="qf-freq">
+                <option value="weekly">Weekly</option>
+                <option value="biweekly">Every 2 weeks</option>
+                <option value="monthly">Monthly</option>
+              </select></div>
+            </div>
+            <div class="grid2">
+              <div><label>Start date</label><input id="qf-start" type="date"></div>
+              <div><label>End date (optional)</label><input id="qf-end" type="date"></div>
+            </div>
+            <p class="muted">Approving this quote puts the pool on that technician's route on the service day, following the frequency and dates above.</p>
+          </div>
+          <div class="rowbtns">
+            <button class="primary" id="btn-quote-save">Save quote</button>
+            <button class="ghost hidden" id="btn-quote-cancel">Cancel edit</button>
+          </div>
         </div>
+        <div class="ok" id="quotes-ok"></div>
         <div id="quotes-list"></div>
       </div>
 
