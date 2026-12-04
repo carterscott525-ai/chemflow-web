@@ -2,6 +2,11 @@
 // Multi-tenant PWA on Supabase (Postgres + Auth + Storage, RLS-enforced tenancy).
 (function(){
 'use strict';
+// Phase 16: snapshot the auth-link hash before creating the Supabase
+// client. Supabase consumes (and may strip) the recovery/error fragment
+// while it establishes the recovery session, so later code cannot rely
+// on location.hash still describing the link the user arrived on.
+var initialAuthHash = String(window.location.hash || '');
 if(!window.CF_CONFIG || !window.CF_CONFIG.url || window.CF_CONFIG.url.indexOf('YOUR-PROJECT') === 0){
   document.body.innerHTML = '<p style="padding:20px;font-family:sans-serif">ChemFlow is not configured yet (missing backend keys in config.js).</p>';
   return;
@@ -197,30 +202,129 @@ $('btn-auth-main').addEventListener('click', function(){
     sb.auth.signUp({ email: email, password: pw }).then(function(r){
       if(r.error){ showErr('auth-err', r.error.message); return; }
       if(!r.data.session){ showOk('auth-ok','Account created — check your email to confirm, then sign in.'); setAuthMode(false); return; }
+      authLinkBlocked = false; // explicit fresh sign-in supersedes an expired-link landing
       boot();
     });
   } else {
     sb.auth.signInWithPassword({ email: email, password: pw }).then(function(r){
       if(r.error){ showErr('auth-err', r.error.message); return; }
+      authLinkBlocked = false; // explicit fresh sign-in supersedes an expired-link landing
       boot();
     });
   }
 });
 $('btn-signout').addEventListener('click', function(){ sb.auth.signOut().then(function(){ location.reload(); }); });
 
-/* ---------------- password reset (Phase 3 pre-launch polish) ---------------- */
-function isRecoveryLink(){ return /type=recovery/.test(location.hash || ''); }
+/* ---------------- password reset (Phase 3 polish, Phase 16 fix) ----------------
+   Phase 16 diagnosis: a recovery link makes Supabase establish a REAL
+   session and fire PASSWORD_RECOVERY, but the old code's only response
+   to that event was showResetCard() — nothing stopped the ordinary
+   bootstrap (init getSession -> boot -> getUser/loadMemberships ->
+   enterApp, and boot's own isRecoveryLink() check raced Supabase
+   consuming/stripping the hash). Whichever async chain finished last
+   won, so the app entered over the reset card. The fix is a sticky
+   recoveryMode flag: once set (from the arrival hash snapshot or the
+   PASSWORD_RECOVERY event, in any order) boot(), enterApp() and
+   showTab() all refuse to run until the reset is completed or
+   cancelled, and completing it signs the recovery session OUT instead
+   of booting into the app with it. */
+/* Phase 16 pure auth-link helpers (kept dependency-free for the harness) */
+function parseAuthHash(hash){
+  var out = { type: null, error: null, errorCode: null, errorDescription: null };
+  var raw = String(hash || '').replace(/^#/, '');
+  if(!raw) return out;
+  raw.split('&').forEach(function(pair){
+    if(!pair) return;
+    var i = pair.indexOf('=');
+    var key = i < 0 ? pair : pair.slice(0, i);
+    var val = i < 0 ? '' : pair.slice(i + 1);
+    try { val = decodeURIComponent(val.replace(/\+/g, ' ')); } catch(e){}
+    if(key === 'type') out.type = val;
+    else if(key === 'error') out.error = val;
+    else if(key === 'error_code') out.errorCode = val;
+    else if(key === 'error_description') out.errorDescription = val;
+  });
+  return out;
+}
+function authHashDecision(hash){
+  var p = parseAuthHash(hash);
+  if(p.error || p.errorCode) return { action: 'error', type: p.type, error: p.error, errorCode: p.errorCode };
+  if(p.type === 'recovery') return { action: 'recovery', type: p.type, error: null, errorCode: null };
+  return { action: 'none', type: p.type, error: null, errorCode: null };
+}
+function appEntryDecision(state){
+  if(state && state.recoveryMode) return 'recovery';
+  if(state && state.authLinkBlocked) return 'auth-error';
+  return 'allow';
+}
+function shouldSuppressAppEntry(state){ return appEntryDecision(state) !== 'allow'; }
+/* End of Phase 16 pure auth-link helpers */
+var initialAuthDecision = authHashDecision(initialAuthHash);
+var recoveryMode = initialAuthDecision.action === 'recovery';
+var authLinkBlocked = initialAuthDecision.action === 'error';
+var leavingRecovery = false;
+function isRecoveryLink(){ return recoveryMode || authHashDecision(location.hash || '').action === 'recovery'; }
+function currentEntryDecision(){ return appEntryDecision({ recoveryMode: recoveryMode, authLinkBlocked: authLinkBlocked }); }
 function showResetCard(){
   $('view-auth').classList.remove('hidden');
   $('view-app').classList.add('hidden');
   $('tabbar').classList.add('hidden');
+  $('btn-signout').classList.add('hidden');
   $('auth-card').classList.add('hidden');
   $('reset-card').classList.remove('hidden');
   window.scrollTo(0, 0);
 }
+function enterRecoveryMode(){
+  recoveryMode = true;
+  authLinkBlocked = false;
+  showResetCard();
+}
+function showSignInCard(message){
+  recoveryMode = false;
+  $('view-auth').classList.remove('hidden');
+  $('view-app').classList.add('hidden');
+  $('tabbar').classList.add('hidden');
+  $('btn-signout').classList.add('hidden');
+  $('reset-card').classList.add('hidden');
+  $('auth-card').classList.remove('hidden');
+  setAuthMode(false);
+  showErr('auth-err','');
+  showOk('auth-ok', message || '');
+  window.scrollTo(0, 0);
+}
+function showAuthLinkError(){
+  authLinkBlocked = true;
+  recoveryMode = false;
+  if(location.hash) history.replaceState(null, '', location.pathname + location.search);
+  showSignInCard('');
+  showErr('auth-err','That password reset link has expired or is invalid. Enter your email above and tap "Forgot password?" to request a new one.');
+}
+function guardAppEntry(){
+  var decision = currentEntryDecision();
+  if(decision === 'recovery'){ showResetCard(); return true; }
+  if(decision === 'auth-error'){ showAuthLinkError(); return true; }
+  return false;
+}
+function leaveRecoveryToSignIn(message){
+  if(leavingRecovery) return;
+  leavingRecovery = true;
+  // Exit recovery mode BEFORE sign-out so no auth event fired by the
+  // sign-out can be mistaken for a fresh recovery, and clear the hash
+  // so a later reload boots as a plain signed-out visit.
+  recoveryMode = false;
+  if(location.hash) history.replaceState(null, '', location.pathname + location.search);
+  var done = function(){
+    leavingRecovery = false;
+    $('reset-password').value = '';
+    showSignInCard(message);
+  };
+  sb.auth.signOut().then(done, done);
+}
 sb.auth.onAuthStateChange(function(event){
-  if(event === 'PASSWORD_RECOVERY') showResetCard();
+  if(event === 'PASSWORD_RECOVERY') enterRecoveryMode();
 });
+if(authLinkBlocked) showAuthLinkError();
+else if(recoveryMode) showResetCard();
 $('btn-forgot').addEventListener('click', function(){
   showErr('auth-err',''); showOk('auth-ok','');
   var email = $('auth-email').value.trim();
@@ -231,18 +335,24 @@ $('btn-forgot').addEventListener('click', function(){
   });
 });
 $('btn-reset-save').addEventListener('click', function(){
+  if(leavingRecovery) return;
   showErr('reset-err',''); showOk('reset-ok','');
   var pw = $('reset-password').value;
   if(!pw || pw.length < 6){ showErr('reset-err','Enter a new password (at least 6 characters).'); return; }
+  var btn = $('btn-reset-save');
+  btn.disabled = true;
   sb.auth.updateUser({ password: pw }).then(function(r){
+    btn.disabled = false;
     if(r.error){ showErr('reset-err', r.error.message); return; }
-    showOk('reset-ok','Password updated. Taking you into the app…');
-    $('reset-card').classList.add('hidden');
-    $('auth-card').classList.remove('hidden');
-    // Clear the recovery marker so a later reload boots normally.
-    if(location.hash) history.replaceState(null, '', location.pathname + location.search);
-    boot();
+    showOk('reset-ok','Password updated.');
+    // Do NOT boot into the app on the recovery session: sign it out and
+    // land on sign-in so the user proves the new password works.
+    leaveRecoveryToSignIn('Password updated — sign in with your new password.');
   });
+});
+$('btn-reset-cancel').addEventListener('click', function(){
+  showErr('reset-err',''); showOk('reset-ok','');
+  leaveRecoveryToSignIn('Password reset cancelled — sign in to continue.');
 });
 
 /* ---------------- memberships (Phase 11) ----------------
@@ -274,7 +384,9 @@ function loadMemberships(user){
 }
 
 function boot(){
-  if(isRecoveryLink()){ showResetCard(); return; }
+  // Phase 16: a recovery session (or an expired-link landing) must never
+  // boot into the app, whatever order the auth events arrived in.
+  if(guardAppEntry()) return;
   sb.auth.getUser().then(function(r){
     if(r.error || !r.data.user){ return; }
     var user = r.data.user;
@@ -350,6 +462,9 @@ function showSetupCard(user){
 }
 
 function enterApp(){
+  // Phase 16 defense in depth: even a direct enterApp() call (setup
+  // flow, invite flow) is refused while recovery mode is active.
+  if(guardAppEntry()) return;
   $('view-auth').classList.add('hidden');
   $('view-app').classList.remove('hidden');
   $('tabbar').classList.remove('hidden');
@@ -389,6 +504,8 @@ function loadTemplate(){
 
 /* ---------------- tabs ---------------- */
 function showTab(name){
+  // Phase 16: no home/tab navigation while recovery mode is active.
+  if(guardAppEntry()) return;
   // Settings are owner-only (Carter, 2026-11-28) — a tech never lands here.
   if(name === 'settings' && me && me.role !== 'owner') name = 'route';
   // The live location watch runs only while the Routes view is open.
