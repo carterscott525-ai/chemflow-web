@@ -1104,6 +1104,17 @@ function drawRoute(payload, note){
   // stops at all — when every stop is completed, the green stops
   // themselves are the list.
   var visibleRouteRows = sortServiceRows(routeRows);
+  // Phase 30: drive-order optimization INSIDE the unserviced
+  // working set (optimizeTodaysStops partitions the rows: the
+  // checked-in stop stays first, serviced stops stay at the bottom
+  // in completion order, untouched). When the optimized order does
+  // not beat the tier order's straight-line distance, the tier
+  // order stands and no line is shown.
+  var optRes = optimizeTodaysStops(visibleRouteRows);
+  visibleRouteRows = optRes.rows;
+  if(optRes.improved){
+    html += '<div class="card"><p class="muted">Optimized order · ~' + optRes.miles.toFixed(1) + ' mi total (straight-line estimate)</p></div>';
+  }
   visibleRouteRows.forEach(function(row){
     var c = row.c;
     var openInfo = row.openInfo;
@@ -2545,6 +2556,157 @@ function sortServiceRows(rows){
     if(a.idx != null && b.idx != null && a.idx !== b.idx) return a.idx - b.idx;
     return String(a.name || '').localeCompare(String(b.name || ''));
   });
+}
+/* ---------------- Phase 30: route optimization ----------------
+   Drive-order optimization for today's stops (Carter, 2026-12-04).
+   Pure functions (exercised in Node). Distances are straight-line
+   haversine — an estimate, labeled as such in the UI; no routing
+   API is involved.
+   Start-point rule: when the caller passes a startPoint (the map's
+   live location fix, mapState.myPos), the path starts there and
+   2-opt may move any stop. With NO startPoint the path is seeded
+   from the FIRST stop in the order handed in (the current tier
+   order): nearest-neighbor grows from that stop and 2-opt never
+   moves it out of first place, so the day still begins with the
+   stop the list already led with.
+   Stops without coordinates are never dropped: when the optimized
+   order wins, they follow the geocoded stops in their incoming
+   relative order. When it does not beat the incoming order, the
+   incoming order is returned untouched (never make it worse).
+   The optimizer is only ever handed the UNSERVICED working set —
+   serviced stops are pinned by the caller (optimizeTodaysStops)
+   and never reach these functions. */
+var ROUTE_MI_PER_KM = 0.621371;
+function routeStopPt(s){
+  if(!s || s.lat == null || s.lng == null) return null;
+  var lat = Number(s.lat), lng = Number(s.lng);
+  if(!isFinite(lat) || !isFinite(lng)) return null;
+  return { lat: lat, lng: lng };
+}
+// Total straight-line miles along startPoint (optional) -> stops,
+// counting only stops that have coordinates.
+function routePathMiles(stops, startPoint){
+  var pts = [];
+  if(startPoint) pts.push(startPoint);
+  (stops || []).forEach(function(s){ var p = routeStopPt(s); if(p) pts.push(p); });
+  var km = 0;
+  for(var i = 1; i < pts.length; i++) km += haversineKm(pts[i - 1], pts[i]);
+  return km * ROUTE_MI_PER_KM;
+}
+// Nearest-neighbor construction. Deterministic: distance ties keep
+// the earliest stop in the incoming order (strict < scan).
+function nearestNeighborOrder(geo, startPoint){
+  var remaining = geo.slice();
+  var out = [];
+  var cur;
+  if(startPoint){
+    cur = startPoint;
+  } else {
+    var seed = remaining.shift();
+    out.push(seed);
+    cur = routeStopPt(seed);
+  }
+  while(remaining.length){
+    var bestI = 0, bestD = Infinity;
+    for(var i = 0; i < remaining.length; i++){
+      var d = haversineKm(cur, routeStopPt(remaining[i]));
+      if(d < bestD){ bestD = d; bestI = i; }
+    }
+    cur = routeStopPt(remaining[bestI]);
+    out.push(remaining.splice(bestI, 1)[0]);
+  }
+  return out;
+}
+// 2-opt improvement on an OPEN path (no return leg). First-
+// improvement with a full rescan after each accepted reversal —
+// deterministic. Without a startPoint, index 0 (the seed stop)
+// never moves; with one, every position is in play because the
+// start leg is priced into routePathMiles.
+function twoOptImprove(order, startPoint){
+  var best = order.slice();
+  var bestMiles = routePathMiles(best, startPoint);
+  var minI = startPoint ? 0 : 1;
+  var improved = true, guard = 0;
+  while(improved && guard++ < 100){
+    improved = false;
+    for(var i = minI; i < best.length - 1 && !improved; i++){
+      for(var j = i + 1; j < best.length; j++){
+        var cand = best.slice(0, i).concat(best.slice(i, j + 1).reverse(), best.slice(j + 1));
+        var m = routePathMiles(cand, startPoint);
+        if(m < bestMiles - 1e-9){ best = cand; bestMiles = m; improved = true; break; }
+      }
+    }
+  }
+  return best;
+}
+// The optimizer. stops: the unserviced working set in its current
+// (tier) order, each {lat, lng} with nulls allowed. Returns
+// {stops, miles, baselineMiles, improved}: on a win, the geocoded
+// stops in drive order followed by the coordinate-less stops in
+// their incoming relative order; otherwise the incoming stops
+// untouched and improved=false.
+function optimizeRouteOrder(stops, startPoint){
+  var list = (stops || []).slice();
+  var geo = [], plain = [];
+  list.forEach(function(s){ (routeStopPt(s) ? geo : plain).push(s); });
+  var baseline = routePathMiles(geo, startPoint);
+  if(geo.length < 2) return { stops: list, miles: baseline, baselineMiles: baseline, improved: false };
+  var opt = twoOptImprove(nearestNeighborOrder(geo, startPoint), startPoint);
+  var miles = routePathMiles(opt, startPoint);
+  if(!(miles < baseline - 1e-9)) return { stops: list, miles: baseline, baselineMiles: baseline, improved: false };
+  return { stops: opt.concat(plain), miles: miles, baselineMiles: baseline, improved: true };
+}
+// drawRoute-side wrapper (NOT pure: reads the geocode cache and
+// the map's live position). Partitions the tier-sorted rows into
+// the checked-in stop (pinned first — the tech is standing there;
+// it never moves), the unserviced working set (optimized), and
+// the serviced tier (pinned last, in completion order, NEVER
+// reordered — Phases 24/27). Coordinates come from the same
+// geocode cache the map pins use, keyed by exact address text.
+// Memoized on the stop set + coords + start bucket (Phase 21's
+// double-render lesson): repeat renders with the same inputs
+// reuse the computed order instead of recomputing.
+var routeOptMemo = { key: null, orderIds: null, miles: 0, improved: false };
+function optimizeTodaysStops(rows){
+  var openRows = [], workRows = [], doneRows = [];
+  (rows || []).forEach(function(r){
+    if(r.done) doneRows.push(r);
+    else if(r.openInfo) openRows.push(r);
+    else workRows.push(r);
+  });
+  if(workRows.length < 2) return { rows: rows, miles: null, improved: false };
+  var cache = geoCache();
+  var stops = workRows.map(function(r){
+    var addr = (r.c.address || '').trim();
+    var hit = addr ? cache[addr] : null;
+    var pt = hit && hit.lat != null ? hit : null;
+    return { row: r, lat: pt ? pt.lat : null, lng: pt ? pt.lng : null };
+  });
+  var startPoint = (typeof mapState !== 'undefined' && mapState && mapState.myPos)
+    ? { lat: mapState.myPos.lat, lng: mapState.myPos.lng } : null;
+  var key = JSON.stringify({
+    o: openRows.map(function(r){ return r.c.id; }),
+    w: stops.map(function(s){ return [s.row.c.id, s.lat, s.lng]; }),
+    d: doneRows.map(function(r){ return r.c.id; }),
+    sp: startPoint ? [Math.round(startPoint.lat * 1000) / 1000, Math.round(startPoint.lng * 1000) / 1000] : null
+  });
+  var orderIds, miles, improved;
+  if(routeOptMemo.key === key){
+    orderIds = routeOptMemo.orderIds; miles = routeOptMemo.miles; improved = routeOptMemo.improved;
+  } else {
+    var res = optimizeRouteOrder(stops, startPoint);
+    orderIds = res.stops.map(function(s){ return s.row.c.id; });
+    miles = res.miles; improved = res.improved;
+    routeOptMemo = { key: key, orderIds: orderIds, miles: miles, improved: improved };
+  }
+  if(!improved) return { rows: rows, miles: miles, improved: false };
+  var byId = {};
+  workRows.forEach(function(r){ byId[r.c.id] = r; });
+  var orderedWork = orderIds.map(function(id){ return byId[id]; }).filter(Boolean);
+  // Safety net: a stop must never vanish — any mismatch falls
+  // back to the incoming order untouched.
+  if(orderedWork.length !== workRows.length) return { rows: rows, miles: miles, improved: false };
+  return { rows: openRows.concat(orderedWork, doneRows), miles: miles, improved: true };
 }
 // Pure directory ordering (exercised in Node), Phase 24 tiers:
 // overdue first (most days overdue first), then due today, then
@@ -6156,7 +6318,7 @@ $('btn-cov-save').addEventListener('click', function(){
 // was a dead tap. Selection is bound per entry (each marker closes
 // over its own entry), so it cannot be affected by how the stops
 // list is sorted or re-sorted.
-var mapState = { map: null, layer: null, myDot: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0, pinGen: 0, routeOrder: {}, placedAt: {} };
+var mapState = { map: null, layer: null, myDot: null, myPos: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0, pinGen: 0, routeOrder: {}, placedAt: {} };
 
 function mapPriority(c, last){
   if(!last) return { color: 'grey', reason: 'No visits yet' };
@@ -6432,6 +6594,10 @@ function processGeoQueue(){
    (stopMapWatch runs on every navigation away). The position is never
    sent to the server and never stored. */
 function drawMyDot(lat, lng){
+  // Phase 30: remember the latest fix — the route optimizer uses
+  // it as its start point when it is available at render time.
+  // Still never sent to the server and never stored (memory only).
+  mapState.myPos = { lat: lat, lng: lng };
   if(!mapState.map) return;
   if(mapState.myDot){ mapState.myDot.setLatLng([lat, lng]); return; }
   mapState.myDot = L.circleMarker([lat, lng], { radius: 8, color: '#fff', weight: 2, fillColor: '#1a73e8', fillOpacity: 1 }).addTo(mapState.map);
