@@ -69,6 +69,11 @@
   .cf-pin{ background:none; border:none; }
   .cf-pin-dot{ width:22px; height:22px; border-radius:50%; border:3px solid #fff; box-shadow:0 1px 5px rgba(0,0,0,.45); }
   .statusdot{ display:inline-block; width:12px; height:12px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 3px rgba(0,0,0,.4); vertical-align:-1px; margin-right:7px; }
+  /* Phase 24 colorblind mode: symbols ride inside the dots/pins so
+     status is readable without color. */
+  .statusdot.cb-dot{ display:inline-flex; align-items:center; justify-content:center; font-size:8px; font-weight:700; line-height:1; color:#fff; }
+  .cf-pin-dot.cb-pin{ display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:700; line-height:1; color:#fff; }
+  .cb-dark{ color:#222 !important; }
   .maplegend{ display:flex; gap:12px; flex-wrap:wrap; margin:10px 2px 0; }
   .maplegend span{ display:flex; align-items:center; gap:5px; font-size:13px; color:var(--mut); }
   .maplegend i{ width:12px; height:12px; border-radius:50%; display:inline-block; border:2px solid #fff; box-shadow:0 0 3px rgba(0,0,0,.4); }
@@ -138,12 +143,7 @@
         <p class="muted">Employers can view and customize any team member's route for today.</p>
       </div>
       <div id="map-el"></div>
-      <div class="maplegend">
-        <span><i style="background:#c0392b"></i>Overdue</span>
-        <span><i style="background:#b7791f"></i>Due today</span>
-        <span><i style="background:#1e7d46"></i>Serviced / on track</span>
-        <span><i style="background:#7a8a91"></i>No service day</span>
-      </div>
+      <div class="maplegend" id="map-legend"></div>
       <div class="rowbtns"><button class="ghost" id="btn-map-loc">My location</button></div>
       <p class="muted" id="map-locmsg"></p>
       <p class="muted" id="map-status"></p>
@@ -568,6 +568,15 @@
         <div id="reminders-list"></div>
         <div class="err" id="reminders-err"></div>
         <div class="ok" id="reminders-ok"></div>
+      </div>
+      <div class="card" id="display-card">
+        <h3>Display</h3>
+        <label for="display-color-mode">Status colors</label>
+        <select id="display-color-mode">
+          <option value="standard" selected>Standard</option>
+          <option value="colorblind">Colorblind-friendly</option>
+        </select>
+        <p class="muted">Colorblind-friendly uses a colorblind-safe palette and adds a symbol to every status — on the map pins, route list, and directory — so a status never depends on color alone. Saved on this device only.</p>
       </div>
       <div class="card owner-card">
         <h3>Checklist template — Standard Visit</h3>

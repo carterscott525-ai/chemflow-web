@@ -919,14 +919,21 @@ function finishRenderRoute(customers, bounds){
       res[2].forEach(function(b){ if(!bodyByCust[b.customer_id]) bodyByCust[b.customer_id] = b.id; });
       customers.forEach(function(c){ c._bodyId = bodyByCust[c.id] || null; });
       var visitedIds = {};
+      var visitedAt = {};
       var openVisits = {};
       res[0].forEach(function(v){
-        if(v.finished_at) visitedIds[v.customer_id] = true;
+        if(v.finished_at){
+          visitedIds[v.customer_id] = true;
+          // Phase 24: latest completion time today — the serviced
+          // block at the bottom of the route list orders by it.
+          var ft = new Date(v.finished_at).getTime();
+          if(visitedAt[v.customer_id] == null || ft > visitedAt[v.customer_id]) visitedAt[v.customer_id] = ft;
+        }
         else if(!openVisits[v.customer_id]) openVisits[v.customer_id] = v;
       });
       var lastByCust = {};
       res[1].forEach(function(v){ if(!lastByCust[v.customer_id]) lastByCust[v.customer_id] = v; });
-      var payload = { customers: customers, visitedIds: visitedIds, openVisits: openVisits, lastByCust: lastByCust, completedKeys: res[3] || {}, profilesMap: profilesMap, templateSteps: template ? template.steps : DEFAULT_STEPS, savedAt: Date.now(), routeTechId: routeTechId };
+      var payload = { customers: customers, visitedIds: visitedIds, visitedAt: visitedAt, openVisits: openVisits, lastByCust: lastByCust, completedKeys: res[3] || {}, profilesMap: profilesMap, templateSteps: template ? template.steps : DEFAULT_STEPS, savedAt: Date.now(), routeTechId: routeTechId };
       try { localStorage.setItem('cf_route_' + dateKey(), JSON.stringify(payload)); } catch(e){}
       drawRoute(payload);
       renderRouteMap(payload);
@@ -953,23 +960,54 @@ function drawRoute(payload, note){
     html += '<div class="card"><p class="muted">No stops on this route today.</p></div>';
   }
   var localOpen = localOpenMap();
-  payload.customers.forEach(function(c){
+  // Phase 24: compute each stop's display status + completion
+  // first, then order the list — uncompleted stops keep their route
+  // order in the needs-service tier; stops completed today sink to
+  // the bottom green block in completion order (sortServiceRows).
+  var routeRows = payload.customers.map(function(c, i){
     var serverOpen = (payload.openVisits || {})[c.id];
     var localRec = localOpen[c.id];
     var openInfo = serverOpen
       ? { visitId: serverOpen.id, startedAt: serverOpen.started_at }
       : (localRec ? { visitId: localRec.visitId, startedAt: localRec.startedAt } : null);
     var done = !openInfo && (payload.visitedIds[c.id] || pend.indexOf(c.id) >= 0);
+    var stKeys = (payload.completedKeys && payload.completedKeys[c.id]) || [];
+    if(payload.visitedIds[c.id] && stKeys.indexOf(dateKey()) < 0) stKeys = stKeys.concat([dateKey()]);
+    return {
+      c: c, idx: i, openInfo: openInfo, done: done,
+      st: displayStatus(c, stKeys, new Date()),
+      tier: done ? 4 : 1, daysOverdue: 0, nextIn: 0,
+      completedAt: (payload.visitedAt || {})[c.id] != null ? payload.visitedAt[c.id] : null,
+      name: c.name || ''
+    };
+  });
+  // Phase 24 (Carter): green stops (serviced / on-track) drop OFF
+  // today's-stops — the route list is an action surface, like the
+  // map. (The DIRECTORY keeps every pool, serviced ones at the
+  // bottom in completion order; only this list and the pins hide
+  // green.) A stop reappears here on its own when its recomputed
+  // display status leaves green.
+  var visibleRouteRows = sortServiceRows(routeRows).filter(function(row){
+    // A stop with a visit still OPEN (checked in, not out) always
+    // stays — its Check Out / Add details buttons live on the card.
+    return !!row.openInfo || (row.st.key !== 'done' && row.st.key !== 'ontrack');
+  });
+  if(payload.customers.length && !visibleRouteRows.length){
+    html += '<div class="card"><p class="muted">All stops serviced today — nothing left on this route.</p></div>';
+  }
+  visibleRouteRows.forEach(function(row){
+    var c = row.c;
+    var openInfo = row.openInfo;
+    var done = row.done;
     var last = payload.lastByCust[c.id];
     var chip = last && last.ph != null
       ? '<span class="chip">Last: pH ' + esc(last.ph) + ' · ORP ' + esc(last.orp == null ? '—' : last.orp) + '</span>'
       : '<span class="chip">No readings yet</span>';
-    // Phase 14: the unified status dot + chip (customerStatus).
-    var stKeys = (payload.completedKeys && payload.completedKeys[c.id]) || [];
-    if(payload.visitedIds[c.id] && stKeys.indexOf(dateKey()) < 0) stKeys = stKeys.concat([dateKey()]);
-    var st = customerStatus(c, stKeys, new Date());
-    var statusDot = '<span class="statusdot" style="background:' + STATUS_HEX[st.color] + '"></span>';
-    var statusChip = '<span class="chip' + (st.key === 'overdue' ? ' warn' : (st.key === 'done' ? ' done' : '')) + '">' + esc(st.label) + '</span>';
+    // Phase 14: the unified status dot + chip (customerStatus,
+    // Phase 24: rendered via displayStatus/statusStyle).
+    var st = row.st;
+    var statusDot = statusDotHtml(st);
+    var statusChip = '<span class="chip' + (st.key === 'overdue' ? ' warn' : (st.key === 'done' ? ' done' : '')) + '">' + esc(statusChipText(st)) + '</span>';
     var effectiveTech = c._effectiveTechId || c._routeTechId || c.technician_id;
     var techName = effectiveTech && payload.profilesMap[effectiveTech] ? payload.profilesMap[effectiveTech].name || payload.profilesMap[effectiveTech].email : 'Unassigned';
     var covTag = '';
@@ -1146,6 +1184,11 @@ function visitLookbackDays(lists){
   });
   return planned ? 45 : 6;
 }
+// Phase 24: side channel from loadCompletedVisitKeys — the same
+// query already selects finished_at, so the completion TIMES ride
+// along at no extra cost: customer id -> [{key, finishedAt(ms)}].
+// The directory's serviced-block ordering reads these.
+var completedVisitTimes = {};
 function loadCompletedVisitKeys(extraList){
   var start = new Date(); start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - visitLookbackDays([customersCache, extraList]));
@@ -1153,11 +1196,14 @@ function loadCompletedVisitKeys(extraList){
     .eq('business_id', me.business_id).gte('started_at', start.toISOString())
     .then(function(r){
       var map = {};
+      var times = {};
       (r.data || []).forEach(function(v){
         if(!v.finished_at) return;
         var k = dateKeyOf(new Date(v.started_at));
         (map[v.customer_id] = map[v.customer_id] || []).push(k);
+        (times[v.customer_id] = times[v.customer_id] || []).push({ key: k, finishedAt: new Date(v.finished_at).getTime() });
       });
+      completedVisitTimes = times;
       return map;
     }, function(){ return {}; });
 }
@@ -1699,7 +1745,81 @@ window.addEventListener('online', flushQueue);
    view used to run — the Phase 9 probe sweep and the Phase 10
    notifications rebuild — so both still fire at sign-in (enterApp
    reaches here through renderRoute) and on every Routes render. */
-var STATUS_HEX = { red: '#c0392b', amber: '#b7791f', green: '#1e7d46', grey: '#7a8a91', blue: '#2f6db3' };
+var STATUS_HEX = { red: '#c0392b', amber: '#b7791f', green: '#1e7d46', grey: '#7a8a91', blue: '#2f6db3', yellow: '#d9a400' };
+/* ---------------- Phase 24: colorblind status colors ----------------
+   A personal DISPLAY preference (Settings → Display, both roles):
+   'standard' keeps the palette above with no symbols; 'colorblind'
+   swaps in the Okabe-Ito colorblind-safe palette AND gives every
+   status a symbol, so status never rides on color alone. Stored on
+   the device only (localStorage cf_color_mode) — it changes nothing
+   permanent and nobody else's view. statusStyle() is the ONE place
+   status → {hex, symbol, dark} is decided; every surface (Routes
+   stop rows, directory rows/chips, map pins/popups) renders through
+   it (statusDotHtml / statusChipText / placePin). */
+var colorMode = 'standard';
+try { if(localStorage.getItem('cf_color_mode') === 'colorblind') colorMode = 'colorblind'; } catch(e){}
+var CB_STATUS = {
+  overdue:     { hex: '#D55E00', symbol: '!', dark: false },
+  due:         { hex: '#E69F00', symbol: '●', dark: false },
+  done:        { hex: '#009E73', symbol: '✓', dark: false },
+  ontrack:     { hex: '#009E73', symbol: '✓', dark: false },
+  early:       { hex: '#F0E442', symbol: '◐', dark: true },
+  unscheduled: { hex: '#999999', symbol: '–', dark: false },
+  ended:       { hex: '#999999', symbol: '–', dark: false },
+  scheduled:   { hex: '#0072B2', symbol: '▸', dark: false }
+};
+var CB_BY_COLOR = {
+  red: CB_STATUS.overdue, amber: CB_STATUS.due, green: CB_STATUS.ontrack,
+  yellow: CB_STATUS.early, grey: CB_STATUS.unscheduled, blue: CB_STATUS.scheduled
+};
+function statusStyle(st){
+  if(colorMode === 'colorblind'){
+    var cb = (st && CB_STATUS[st.key]) || (st && CB_BY_COLOR[st.color]) || CB_STATUS.unscheduled;
+    return { hex: cb.hex, symbol: cb.symbol, dark: !!cb.dark };
+  }
+  return { hex: (st && STATUS_HEX[st.color]) || STATUS_HEX.grey, symbol: '', dark: false };
+}
+function statusDotHtml(st){
+  var s = statusStyle(st);
+  if(!s.symbol) return '<span class="statusdot" style="background:' + s.hex + '"></span>';
+  return '<span class="statusdot cb-dot' + (s.dark ? ' cb-dark' : '') + '" style="background:' + s.hex + '">' + esc(s.symbol) + '</span>';
+}
+function statusChipText(st){
+  var s = statusStyle(st);
+  return (s.symbol ? s.symbol + ' ' : '') + (st ? st.label : '');
+}
+function setColorMode(mode){
+  colorMode = mode === 'colorblind' ? 'colorblind' : 'standard';
+  try { localStorage.setItem('cf_color_mode', colorMode); } catch(e){}
+  applyColorMode();
+  // Re-render the current view's statuses/pins in the new mode.
+  if(me && typeof renderRoute === 'function' && !$('tab-route').classList.contains('hidden')) renderRoute();
+  else if(me && typeof renderDirectory === 'function') renderDirectory();
+}
+function applyColorMode(){
+  if(document.body) document.body.classList.toggle('cb-mode', colorMode === 'colorblind');
+  var sel = $('display-color-mode');
+  if(sel) sel.value = colorMode;
+  renderMapLegend();
+}
+// The Routes map legend renders through statusStyle like every
+// other surface, so it tracks the active palette (and gains the
+// Phase 24 "can service early" entry the yellow pins need).
+function renderMapLegend(){
+  var el = $('map-legend');
+  if(!el) return;
+  var items = [
+    { key: 'overdue', color: 'red', label: 'Overdue' },
+    { key: 'due', color: 'amber', label: 'Due today' },
+    { key: 'early', color: 'yellow', label: 'Can service early' },
+    { key: 'ontrack', color: 'green', label: 'Serviced / on track' },
+    { key: 'unscheduled', color: 'grey', label: 'No service day' }
+  ];
+  el.innerHTML = items.map(function(it){
+    var s = statusStyle(it);
+    return '<span><i style="background:' + s.hex + '"></i>' + (s.symbol ? esc(s.symbol) + ' ' : '') + esc(it.label) + '</span>';
+  }).join('');
+}
 var dirRows = []; // latest buildDirectoryRows output; the directory search filters this
 
 // One status language for every surface (Routes stop rows, the
@@ -1738,34 +1858,125 @@ function nextDueInDays(c, now){
   if(idx < 0) return null;
   return (idx - (now || new Date()).getDay() + 7) % 7;
 }
-// Pure directory ordering (exercised in Node): overdue first (most
-// days overdue first), then due today, then on-track / serviced by
-// next due weekday (soonest first), then unscheduled; name breaks
-// ties. A serviced-today pool whose day is today sorts a full week
-// out within the on-track group.
-function buildDirectoryRows(list, keysByCust, now){
+/* ---------------- Phase 24: "can service early" (yellow) + sorting ----
+   The yellow tier is DISPLAY-ONLY: a pool that is not due today but
+   whose next occurrence lands in 1–2 days can reasonably be serviced
+   early, so lists/pins show it yellow ("Due <Weekday> — can service
+   early") and sort it above the rest of the on-track pools. It is
+   computed here, at the status-for-display layer — customerStatus,
+   serviceItemFor and every due/overdue/notification/coverage
+   consumer keep their original semantics untouched. */
+// Pure: an on-track status becomes the early status only when the
+// next occurrence is 1–2 days out and the pool has not already been
+// serviced for that upcoming occurrence.
+function earlyStatus(st, daysUntil, serviced, weekdayName){
+  if(!st || st.key !== 'ontrack' || serviced) return null;
+  if(daysUntil == null || daysUntil < 1 || daysUntil > 2) return null;
+  return { key: 'early', color: 'yellow', label: 'Due ' + (weekdayName || '') + ' — can service early' };
+}
+// True when a completed-visit key falls inside [due, due+6] for the
+// occurrence starting at dueDate.
+function servicedInWindow(completedKeys, dueDate){
+  if(!dueDate) return false;
+  var dk = dateKeyOf(dueDate), ek = dateKeyOf(addDaysTo(dueDate, 6));
+  return (completedKeys || []).some(function(k){ return k >= dk && k <= ek; });
+}
+// The status the lists/pins DISPLAY for a customer: customerStatus,
+// upgraded to the yellow early status when it qualifies. Planned
+// pools use their frequency-aware next occurrence (serviceDueInfo),
+// never a raw weekday.
+function displayStatus(c, completedKeys, now){
+  var st = customerStatus(c, completedKeys, now);
+  if(st.key !== 'ontrack') return st;
+  var info = serviceDueInfo(c, now || new Date());
+  if(!info.nextDue) return st;
+  var start = dayStartOf(now || new Date());
+  var days = Math.round((dayStartOf(info.nextDue).getTime() - start.getTime()) / 86400000);
+  var e = earlyStatus(st, days, servicedInWindow(completedKeys, info.nextDue), WEEKDAY_NAMES[info.nextDue.getDay()]);
+  return e || st;
+}
+// The latest completion time (ms) inside the customer's CURRENT
+// window [currentDue, currentDue+6], or null when the pool has not
+// been serviced in this window. times = [{key, finishedAt}] for the
+// customer (see completedVisitTimes). Falls back to key coverage
+// (completedAt stays null) when no times are available.
+function servicedAtFor(c, completedKeys, times, now){
+  var info = serviceDueInfo(c, now || new Date());
+  if(!info.currentDue || info.state !== 'active') return null;
+  if(!servicedInWindow(completedKeys, info.currentDue)) return null;
+  var dk = dateKeyOf(info.currentDue), ek = dateKeyOf(addDaysTo(info.currentDue, 6));
+  var best = null;
+  (times || []).forEach(function(t){
+    if(t.key >= dk && t.key <= ek && t.finishedAt != null && (best == null || t.finishedAt > best)) best = t.finishedAt;
+  });
+  return { completedAt: best };
+}
+// Sort tiers for the tech-facing lists: 0 overdue, 1 due today,
+// 2 can-service-early (yellow), 3 everything else, 4 serviced in the
+// current window (sinks to the bottom, green).
+function serviceTierFor(st, serviced){
+  if(st && st.key === 'overdue') return 0;
+  if(st && st.key === 'due') return 1;
+  // Early beats serviced: a yellow pool WAS serviced for its last
+  // occurrence (that is what makes it a candidate), but its display
+  // status has left green — it is actionable again, not bottom-block.
+  if(st && st.key === 'early') return 2;
+  if(serviced || (st && st.key === 'done')) return 4;
+  return 3;
+}
+// Pure shared ordering (exercised in Node) for directory rows and
+// today's stops. Rows carry {tier, daysOverdue, nextIn, completedAt,
+// name, idx}: tiers ascend; overdue by most-overdue first; the
+// serviced block reads in completion order (first completed first,
+// most recently completed LAST); other tiers by next-due soonest;
+// idx (original order) breaks remaining ties, then name.
+function sortServiceRows(rows){
+  return (rows || []).slice().sort(function(a, b){
+    if(a.tier !== b.tier) return a.tier - b.tier;
+    if(a.tier === 0 && (a.daysOverdue || 0) !== (b.daysOverdue || 0)) return (b.daysOverdue || 0) - (a.daysOverdue || 0);
+    if(a.tier === 4){
+      var av = a.completedAt == null ? -Infinity : a.completedAt;
+      var bv = b.completedAt == null ? -Infinity : b.completedAt;
+      if(av !== bv) return av - bv;
+    }
+    if(a.tier !== 0 && a.tier !== 4 && (a.nextIn == null ? 99 : a.nextIn) !== (b.nextIn == null ? 99 : b.nextIn)) return (a.nextIn == null ? 99 : a.nextIn) - (b.nextIn == null ? 99 : b.nextIn);
+    if(a.idx != null && b.idx != null && a.idx !== b.idx) return a.idx - b.idx;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+}
+// Pure directory ordering (exercised in Node), Phase 24 tiers:
+// overdue first (most days overdue first), then due today, then
+// can-service-early, then the rest by next due (soonest first), and
+// pools serviced in their current window at the BOTTOM in
+// completion order. timesByCust (optional) maps customer id ->
+// [{key, finishedAt}] and supplies the completion times.
+function buildDirectoryRows(list, keysByCust, now, timesByCust){
   now = now || new Date();
   var start = new Date(now); start.setHours(0, 0, 0, 0);
-  var rows = (list || []).map(function(c){
+  var rows = (list || []).map(function(c, i){
     var keys = (keysByCust || {})[c.id] || [];
-    var st = customerStatus(c, keys, now);
+    var st = displayStatus(c, keys, now);
     var daysOverdue = 0;
     if(st.key === 'overdue'){
       var it = serviceItemFor(c, keys, now);
       if(it) daysOverdue = Math.round((start.getTime() - it.time) / 86400000);
     }
-    var nextIn = nextDueInDays(c, now);
-    if(nextIn === 0 && st.key !== 'due') nextIn = 7;
-    var rank = st.key === 'overdue' ? 0 : st.key === 'due' ? 1 : (st.key === 'unscheduled' || st.key === 'ended') ? 3 : 2;
-    return { c: c, st: st, rank: rank, daysOverdue: daysOverdue, nextIn: nextIn == null ? 99 : nextIn };
+    // Next occurrence (frequency-aware) drives the within-tier
+    // order; fall back to the plain weekday distance.
+    var info = serviceDueInfo(c, now);
+    var nextIn = null;
+    if(info.nextDue) nextIn = Math.round((dayStartOf(info.nextDue).getTime() - start.getTime()) / 86400000);
+    if(nextIn == null) nextIn = nextDueInDays(c, now);
+    if(nextIn === 0 && st.key !== 'due' && st.key !== 'done') nextIn = 7;
+    var serviced = servicedAtFor(c, keys, (timesByCust || {})[c.id] || [], now);
+    return {
+      c: c, st: st, tier: serviceTierFor(st, serviced),
+      daysOverdue: daysOverdue, nextIn: nextIn == null ? 99 : nextIn,
+      completedAt: serviced ? serviced.completedAt : null,
+      name: c.name || '', idx: i
+    };
   });
-  rows.sort(function(a, b){
-    if(a.rank !== b.rank) return a.rank - b.rank;
-    if(a.rank === 0 && a.daysOverdue !== b.daysOverdue) return b.daysOverdue - a.daysOverdue;
-    if(a.rank === 2 && a.nextIn !== b.nextIn) return a.nextIn - b.nextIn;
-    return String(a.c.name || '').localeCompare(String(b.c.name || ''));
-  });
-  return rows;
+  return sortServiceRows(rows);
 }
 function renderDirectory(){
   if(!me || !$('dir-list')) return;
@@ -1786,7 +1997,7 @@ function renderDirectory(){
     // rule the Notifications feed and the dose panel use).
     var visible = list.filter(function(c){ return canUseDashboard(c); });
     return loadCompletedVisitKeys(list).then(function(keysByCust){
-      dirRows = buildDirectoryRows(visible, keysByCust, new Date());
+      dirRows = buildDirectoryRows(visible, keysByCust, new Date(), completedVisitTimes);
       drawDirectoryList();
       refreshProbeAlerts(list);
       refreshNotifications();
@@ -1813,10 +2024,10 @@ function drawDirectoryList(){
     var techName = c.technician_id && profilesMap[c.technician_id] ? (profilesMap[c.technician_id].name || profilesMap[c.technician_id].email) : 'Unassigned';
     var chipCls = r.st.key === 'overdue' ? ' warn' : (r.st.key === 'done' ? ' done' : '');
     return '<div class="card stopcard" data-dir-cust="' + c.id + '">' +
-      '<h3><span class="statusdot" style="background:' + STATUS_HEX[r.st.color] + '"></span>' + esc(c.name) + '</h3>' +
+      '<h3>' + statusDotHtml(r.st) + esc(c.name) + '</h3>' +
       '<div class="muted">' + esc(c.address || '') + '</div>' +
       '<div class="muted">Ideal day: ' + esc(c.service_day || 'Not set') + ' · ' + esc(techName) + '</div>' +
-      '<span class="chip' + chipCls + '">' + esc(r.st.label) + '</span>' +
+      '<span class="chip' + chipCls + '">' + esc(statusChipText(r.st)) + '</span>' +
       '</div>';
   }).join('');
   Array.prototype.forEach.call(el.querySelectorAll('[data-dir-cust]'), function(row){
@@ -4935,7 +5146,9 @@ $('btn-cov-save').addEventListener('click', function(){
 // Phase 15: the map pins EVERY customer in the directory (the same
 // visibility rule as renderDirectory — owner: all active customers;
 // tech: assigned only), unioned with today's viewed-route stops so a
-// stop is never missing; pins stay colored by customerStatus, and a
+// stop is never missing — Phase 24 exception: green (serviced /
+// on-track) customers are NOT pinned (see buildMapPinEntries);
+// pins stay colored by customerStatus, and a
 // pinned customer who is on today's viewed route is flagged in the
 // popup with their stop number (see renderRouteMap). Location from
 // "My location" / the live dot is used on this device only — never
@@ -5071,17 +5284,27 @@ function loadMapPinData(payload){
 }
 
 // Pure pin-entry builder (exercised in Node): one entry per customer,
-// colored by the unified customerStatus, carrying the chemistry
-// verdict for the popup and the customer's stop number on today's
-// viewed route (null when they are not on it).
+// colored by the unified display status (Phase 24: displayStatus —
+// customerStatus plus the display-only yellow early tier), carrying
+// the chemistry verdict for the popup and the customer's stop number
+// on today's viewed route (null when they are not on it).
 function buildMapPinEntries(customers, lastByCust, completedKeys, routeOrder, now){
   return (customers || []).map(function(c){
     var last = (lastByCust || {})[c.id] || null;
     return {
       customer: c, last: last, prio: mapPriority(c, last),
-      status: customerStatus(c, (completedKeys || {})[c.id] || [], now || new Date()),
+      status: displayStatus(c, (completedKeys || {})[c.id] || [], now || new Date()),
       stopNo: (routeOrder || {})[c.id] || null
     };
+  }).filter(function(e){
+    // Phase 24 (Carter): green pools (serviced / on-track) get NO
+    // pin — the map is an action surface. They reappear on their
+    // own when their display status leaves green (e.g. yellow
+    // "can service early" as the next due comes within 2 days),
+    // because the status is recomputed on every render. Filtered
+    // here, in the pure builder, so the unplaced list (built from
+    // the same entries) excludes them too. Both color modes.
+    return e.status.key !== 'done' && e.status.key !== 'ontrack';
   });
 }
 
@@ -5120,7 +5343,7 @@ function pinPopupHtml(e){
     : '';
   return '<strong>' + esc(e.customer.name) + '</strong>' +
     '<div class="muted">' + esc(e.customer.address || '') + '</div>' +
-    '<div>' + esc(e.status.label) + '</div>' +
+    '<div>' + esc(statusChipText(e.status)) + '</div>' +
     '<div class="muted">Ideal day: ' + esc(e.customer.service_day || 'Not set') + '</div>' +
     (e.stopNo ? '<div>Stop #' + e.stopNo + ' today</div>' : '') +
     '<div>' + esc(e.prio.reason) + '</div>' + lastLine +
@@ -5129,9 +5352,13 @@ function pinPopupHtml(e){
 
 function placePin(e, lat, lng){
   e.placed = true;
+  var ps = statusStyle(e.status);
+  var pinHtml = ps.symbol
+    ? '<div class="cf-pin-dot cb-pin' + (ps.dark ? ' cb-dark' : '') + '" style="background:' + ps.hex + '">' + esc(ps.symbol) + '</div>'
+    : '<div class="cf-pin-dot" style="background:' + ps.hex + '"></div>';
   var icon = L.divIcon({
     className: 'cf-pin',
-    html: '<div class="cf-pin-dot" style="background:' + STATUS_HEX[e.status.color] + '"></div>',
+    html: pinHtml,
     iconSize: [22, 22], iconAnchor: [11, 11]
   });
   var marker = L.marker([lat, lng], { icon: icon }).addTo(mapState.layer);
@@ -5241,6 +5468,9 @@ $('btn-map-loc').addEventListener('click', function(){
 if('serviceWorker' in navigator){
   navigator.serviceWorker.register('sw.js').catch(function(){});
 }
+var colorModeSel = $('display-color-mode');
+if(colorModeSel) colorModeSel.addEventListener('change', function(){ setColorMode(colorModeSel.value); });
+applyColorMode(); // Phase 24: paint the saved status-color mode (select, legend, body class)
 resetCustomerForm();
 setAuthMode(false);
 prefillSignInEmail(); // Phase 20: remembered email ready on first paint
