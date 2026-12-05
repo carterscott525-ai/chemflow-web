@@ -720,7 +720,7 @@ function showTab(name){
     Array.prototype.forEach.call(document.querySelectorAll('.owner-card'), function(el){
       el.classList.toggle('hidden', !isOwner);
     });
-    if(isOwner){ renderSteps(); renderDefaults(); renderTypes(); renderCoverageSettings(); }
+    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTypes(); renderCoverageSettings(); }
     renderDevices();
     renderQuoteReminders();
   }
@@ -1479,6 +1479,7 @@ function openCheckin(customer, routePayload){
   $('ci-chem-alk-amt').value = ''; $('ci-chem-alk-unit').value = 'lbs';
   $('ci-chem-custom-name').value = ''; $('ci-chem-custom-amt').value = ''; $('ci-chem-custom-unit').value = 'fl oz';
   refreshCiChrome();
+  initDoseCalc(customer); // Phase 29: dosing calculator for this customer's bodies
   if(openInfo && navigator.onLine){
     var vid = openInfo.visitId;
     sb.from('visit_checklist').select('step_label, done').eq('visit_id', vid).then(function(r){
@@ -1646,6 +1647,489 @@ function collectDetails(){
     }),
     chemicals: collectChemicals()
   };
+}
+
+/* ---------------- Phase 29: dosing calculator ----------------
+   Method: the industry-standard LSI + difference-based dosing model
+   (continuous LSI formula, CYA-corrected carbonate alkalinity, doses
+   scaled per 10,000 gallons) — see dosing-calculator-spec.md. Pure
+   functions first (unit-tested in the Phase 29 harness), then the
+   visit-flow / customer-page wiring. ORP is NOT a dosing input.
+   The calculator is OPTIONAL assistance: nothing here is wired into
+   collectDetails/collectChemicals, so check-in/out work exactly as
+   before for anyone who never opens it. */
+
+// Chlorine products: strength = % available chlorine; amount unit is
+// fl oz for liquids, oz by weight for solids. Side effects are per
+// +1 ppm FC added.
+var DOSE_CHLORINE_PRODUCTS = {
+  liquid125: { label: 'Liquid chlorine 12.5%', strength: 12.5, unit: 'fl oz' },
+  liquid10:  { label: 'Liquid chlorine 10%', strength: 10, unit: 'fl oz' },
+  calhypo65: { label: 'Cal-hypo 65%', strength: 65, unit: 'oz', chPerFc: 0.71 },
+  calhypo73: { label: 'Cal-hypo 73%', strength: 73, unit: 'oz', chPerFc: 0.71 },
+  dichlor56: { label: 'Dichlor 56%', strength: 56, unit: 'oz', cyaPerFc: 0.91 },
+  dichlor62: { label: 'Dichlor 62%', strength: 62, unit: 'oz', cyaPerFc: 0.91 },
+  trichlor:  { label: 'Trichlor 90%', strength: 90, unit: 'oz', cyaPerFc: 0.61 }
+};
+var DOSE_ACID_PRODUCTS = {
+  muriatic: { label: 'Muriatic acid 31.45%', unit: 'fl oz', dryFactor: 1 },
+  dryacid:  { label: 'Dry acid (sodium bisulfate) 93%', unit: 'oz', dryFactor: 1.35 }
+};
+// Typical single-visit change for each factor — a computed dose past
+// 4x this is almost certainly a typo'd reading, so we warn (spec §5d).
+var DOSE_TYPICAL_DELTA = { fc: 3, ph: 0.2, ta: 20, ch: 20, cya: 10, salt: 500 };
+
+function doseRound(x, step){ if(x == null || isNaN(x)) return x; return Math.round(x / step) * step; }
+function doseFmt(x){ return (Math.round(x * 10) / 10).toString(); }
+
+// Taylor CYA correction factors by pH (spec §2c), linear-interpolated.
+function cyaCorrectionFactor(ph){
+  var P = [7.0, 7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 7.7, 7.8, 7.9, 8.0];
+  var F = [0.22, 0.24, 0.26, 0.28, 0.30, 0.32, 0.33, 0.34, 0.35, 0.36, 0.37];
+  var p = Math.min(8.0, Math.max(7.0, ph));
+  for(var i = 0; i < P.length - 1; i++){
+    if(p <= P[i + 1]){ var f = (p - P[i]) / (P[i + 1] - P[i]); return F[i] + f * (F[i + 1] - F[i]); }
+  }
+  return F[F.length - 1];
+}
+
+// LSI bands (spec §2d). Every band carries a text label AND a symbol —
+// the meaning never rides on color alone (Phase 24 rule).
+function lsiBandFor(lsi){
+  if(lsi == null || isNaN(lsi)) return null;
+  if(lsi <= -0.30) return { key: 'red', label: 'Aggressive — corrosive', hex: '#c62828', symbol: '!' };
+  if(lsi < 0) return { key: 'yellow', label: 'Slightly aggressive', hex: '#b8860b', symbol: '◐' };
+  if(lsi <= 0.30) return { key: 'green', label: 'Balanced', hex: '#2e7d32', symbol: '✓' };
+  return { key: 'purple', label: 'Scale-forming', hex: '#7b1fa2', symbol: '▲' };
+}
+
+// Continuous LSI (spec §2a). r: {ph, tempF, ch, ta, cya, tds, salt,
+// sanitizer}. Needs ph/ta/ch; temp defaults to 84°F, CYA to 0, TDS to
+// 1000 (chlorine pool) or salt+1000 (salt pool) — defaults are flagged
+// estimated so the UI can say so.
+function computeLSI(r){
+  if(!r || r.ph == null || r.ta == null || r.ch == null) return null;
+  var tempF = r.tempF != null ? r.tempF : 84;
+  var cya = r.cya != null ? r.cya : 0;
+  var tds, tdsEstimated = false;
+  if(r.tds != null) tds = r.tds;
+  else if(r.salt != null){ tds = r.salt + 1000; tdsEstimated = true; }
+  else if(r.sanitizer === 'salt'){ tds = 4200; tdsEstimated = true; }
+  else { tds = 1000; tdsEstimated = true; }
+  var carb = r.ta - cya * cyaCorrectionFactor(r.ph);
+  var carbClamped = false;
+  if(carb <= 0){ carb = 1; carbClamped = true; }
+  var ch = r.ch > 0 ? r.ch : 1;
+  var A = (Math.log10(tds) - 1) / 10;
+  var TK = (tempF - 32) * 5 / 9 + 273.15;
+  var B = -13.12 * Math.log10(TK) + 34.55;
+  var C = Math.log10(ch) - 0.4;
+  var D = Math.log10(carb);
+  var pHs = (9.3 + A + B) - (C + D);
+  var lsi = r.ph - pHs;
+  return { lsi: lsi, band: lsiBandFor(lsi), carbonateAlk: carb, carbClamped: carbClamped,
+           tdsUsed: tds, tdsEstimated: tdsEstimated, tempEstimated: r.tempF == null };
+}
+
+// FC targets from CYA (spec §5b formulas — min 7.5% of CYA, dose-to
+// ~10%, shock 40%; salt pools min 5%). Floors: min 2, target 3,
+// shock 10.
+function fcTargetsFor(cya, sanitizer){
+  if(cya == null) return { min: null, target: null, shock: null };
+  var minPct = sanitizer === 'salt' ? 0.05 : 0.075;
+  return {
+    min: Math.max(2, minPct * cya),
+    target: Math.max(3, 0.10 * cya),
+    shock: Math.max(10, 0.40 * cya)
+  };
+}
+
+// Default dose targets for a body (spec §5b). pH target is the spec's
+// 7.5 clamped into the customer's own stored ph_min/ph_max range.
+function defaultDoseTargets(customer, body, readings){
+  var sanitizer = body ? body.sanitizer_type : null;
+  var ft = fcTargetsFor(readings && readings.cya != null ? readings.cya : null, sanitizer);
+  var phT = 7.5;
+  if(customer){
+    if(customer.ph_min != null && phT < customer.ph_min) phT = Number(customer.ph_min);
+    if(customer.ph_max != null && phT > customer.ph_max) phT = Number(customer.ph_max);
+  }
+  var surface = body ? body.surface_type : null;
+  var chT = (surface === 'vinyl' || surface === 'fiberglass') ? 200 : 300;
+  return {
+    fc: ft.target, ph: phT, ta: 80, ch: chT,
+    cya: sanitizer === 'salt' ? 75 : 40,
+    salt: sanitizer === 'salt' ? 3200 : null
+  };
+}
+
+// Volume estimator (spec §5a). shape: 'rectangle' (a=length, b=width),
+// 'round' (a=diameter), 'oval' (a=long, b=short), 'kidney'
+// (a=length, b=width, uses the 0.45–0.6 factor's midpoint 0.525).
+// depthFt = average depth. Result rounded to the nearest 10 gal —
+// it is an estimate, the UI labels it as one.
+function estimateGallons(shape, a, b, depthFt){
+  if(!(a > 0) || !(depthFt > 0)) return null;
+  var g = null;
+  if(shape === 'round') g = a * a * depthFt * 5.9;
+  else if(shape === 'oval'){ if(!(b > 0)) return null; g = a * b * depthFt * 5.9; }
+  else if(shape === 'kidney'){ if(!(b > 0)) return null; g = a * b * depthFt * 7.48 * 0.525; }
+  else { if(!(b > 0)) return null; g = a * b * depthFt * 7.48; }
+  return Math.round(g / 10) * 10;
+}
+
+// The calculator itself. input: { volume, sanitizer, readings:
+// {fc, ph, ta, cya, ch, salt, tempF, tds}, targets: {fc, ph, ta, ch,
+// cya, salt}, products: {chlorine: key, acid: key} }.
+// Returns { blocked:'novolume' } when volume is missing — never a
+// guessed dose. Otherwise { doses (in spec §5c order: TA, pH,
+// CH/CYA/salt, FC last), notes, warnings, predicted, lsiNow,
+// lsiAfter, noSwim }. Dose entries: { key, order, label, productLabel,
+// logName (visit_chemicals name or null when not apply-able), staged,
+// amountRaw, amount (rounded to measurable), unit, bags, note }.
+function computeDoses(input){
+  var volume = input && input.volume != null ? Number(input.volume) : null;
+  if(!volume || !(volume > 0)){
+    return { blocked: 'novolume', doses: [], notes: [], warnings: [], predicted: null, lsiNow: null, lsiAfter: null, noSwim: false };
+  }
+  var r = input.readings || {};
+  var t = input.targets || {};
+  var products = input.products || {};
+  var chlorine = DOSE_CHLORINE_PRODUCTS[products.chlorine] || DOSE_CHLORINE_PRODUCTS.liquid125;
+  var acidProd = DOSE_ACID_PRODUCTS[products.acid] || DOSE_ACID_PRODUCTS.muriatic;
+  var sanitizer = input.sanitizer || null;
+  var scale = volume / 10000;
+  var doses = [], notes = [], warnings = [];
+  var pred = { fc: r.fc, ph: r.ph, ta: r.ta, cya: r.cya, ch: r.ch, salt: r.salt };
+  var inRange = function(key, v){
+    var ranges = { ph: [7.0, 8.0], ta: [0, 240], ch: [0, 1200], cya: [0, 200], fc: [0, 60], salt: [0, 8000] };
+    var rg = ranges[key]; if(!rg) return true;
+    if(v < rg[0] || v > rg[1]){ warnings.push('Target ' + key.toUpperCase() + ' of ' + v + ' is outside the safe range (' + rg[0] + '–' + rg[1] + ') — that correction was skipped. Check the target.'); return false; }
+    return true;
+  };
+  var tooBig = function(key, delta){
+    if(delta > 4 * DOSE_TYPICAL_DELTA[key]) warnings.push('The ' + key.toUpperCase() + ' change here is more than 4× a typical visit dose — double-check the reading before adding this much.');
+  };
+
+  // ---- 1. Alkalinity first (it buffers everything else) ----
+  var hasBicarb = false;
+  if(t.ta != null && r.ta != null && inRange('ta', t.ta)){
+    if(t.ta > r.ta){
+      var dTa = t.ta - r.ta; tooBig('ta', dTa);
+      var bicarbRaw = scale * (dTa / 10) * 1.40;
+      doses.push({ key: 'bicarb', order: 1, label: 'Raise alkalinity', productLabel: 'Sodium bicarbonate (baking soda)',
+        logName: 'Alkalinity increaser', staged: false, amountRaw: bicarbRaw, amount: doseRound(bicarbRaw, 0.25), unit: 'lbs',
+        note: 'Bicarb raises pH only slightly — the right tool when TA is low but pH is fine.' });
+      pred.ta = t.ta; hasBicarb = true;
+    } else if(t.ta < r.ta){
+      var dTaDown = r.ta - t.ta;
+      var totalAcidFl = scale * (dTaDown / 10) * 25.6; // muriatic-equivalent total
+      var totAmt = acidProd.dryFactor > 1 ? totalAcidFl * 1.35 : totalAcidFl;
+      doses.push({ key: 'taLower', order: 1, label: 'Lower alkalinity (staged)', productLabel: acidProd.label,
+        logName: null, staged: true, amountRaw: totAmt, amount: doseRound(totAmt, acidProd.unit === 'oz' ? 0.5 : 1), unit: acidProd.unit,
+        note: 'Lower TA in stages, never one pour: add acid to bring pH to about 7.2, then aerate to raise pH back toward 7.6 (aeration raises pH without raising TA). Repeat until TA reaches target. Total acid across all stages ≈ the amount shown.' });
+    }
+  }
+
+  // ---- 2. pH ----
+  var hasAcid = false;
+  if(t.ph != null && r.ph != null && Math.abs(t.ph - r.ph) >= 0.05 && inRange('ph', t.ph)){
+    if(t.ph < r.ph){
+      var move = r.ph - t.ph;
+      var cappedMove = Math.min(move, 0.4); // spec §5d: never one dose past a 0.4 pH move
+      if(move > 0.4) warnings.push('That pH drop is more than 0.4 — the dose shown only covers the first 0.4. Retest and repeat if needed.');
+      var taBuf = pred.ta != null ? pred.ta : r.ta;
+      var acidFl = scale * ((taBuf != null ? taBuf : 100) / 100) * (cappedMove / 0.1) * 8.0; // muriatic fl oz
+      var aAmt = acidProd.dryFactor > 1 ? acidFl * 1.35 : acidFl;
+      doses.push({ key: 'acid', order: 2, label: 'Lower pH', productLabel: acidProd.label,
+        logName: 'Acid', staged: false, amountRaw: aAmt, amount: doseRound(aAmt, acidProd.unit === 'oz' ? 0.5 : 1), unit: acidProd.unit,
+        note: 'Add ¾ of this first, circulate at least 30 minutes, then retest before adding the rest.' });
+      hasAcid = true;
+      if(pred.ta != null) pred.ta = pred.ta - (acidFl / scale) / 25.6 * 10; // acid also lowers TA (spec §3.2)
+      pred.ph = r.ph - cappedMove;
+    } else {
+      var dPhUp = t.ph - r.ph; tooBig('ph', dPhUp);
+      var sodaRaw = scale * (dPhUp / 0.2) * 6;
+      doses.push({ key: 'sodaash', order: 2, label: 'Raise pH', productLabel: 'Soda ash (sodium carbonate)',
+        logName: 'Soda ash', staged: false, amountRaw: sodaRaw, amount: doseRound(sodaRaw, 0.5), unit: 'oz',
+        note: 'Add ¾ of this first, circulate at least 30 minutes, then retest before adding the rest.' + (r.ta != null && r.ta >= 100 ? ' TA is already high — aeration alone raises pH without raising TA, and may be the better fix.' : '') });
+      if(pred.ta != null) pred.ta = pred.ta + (sodaRaw / 16) / scale * 11; // soda ash also raises TA (spec §3.3)
+      pred.ph = t.ph;
+    }
+  }
+
+  // ---- 3. Calcium / CYA / salt (slow, infrequent) ----
+  if(t.ch != null && r.ch != null && inRange('ch', t.ch)){
+    if(t.ch > r.ch){
+      var dCh = t.ch - r.ch; tooBig('ch', dCh);
+      var caRaw = scale * (dCh / 10) * 1.22;
+      doses.push({ key: 'calcium', order: 3, label: 'Raise calcium hardness', productLabel: 'Calcium chloride',
+        logName: 'Calcium chloride', staged: false, amountRaw: caRaw, amount: doseRound(caRaw, 0.25), unit: 'lbs',
+        note: 'Pre-dissolve in a bucket of pool water and add in split doses around the pool.' + (hasBicarb ? ' Do not add at the same time as the baking soda — it can cloud the water.' : '') });
+      pred.ch = t.ch;
+    } else if(t.ch < r.ch) notes.push('Nothing lowers calcium hardness except draining some water and refilling (about ' + Math.round((r.ch - t.ch) / r.ch * 100) + '% for this target).');
+  }
+  if(t.cya != null && r.cya != null && inRange('cya', t.cya)){
+    if(t.cya > r.cya){
+      var dCya = t.cya - r.cya; tooBig('cya', dCya);
+      var cyaRaw = scale * (dCya / 10) * 13;
+      doses.push({ key: 'cya', order: 4, label: 'Raise stabilizer (CYA)', productLabel: 'Cyanuric acid',
+        logName: 'Stabilizer', staged: false, amountRaw: cyaRaw, amount: doseRound(cyaRaw, 0.5), unit: 'oz',
+        note: 'Dissolves slowly — sock in the skimmer. Retest after 24–48 hours before adding any more; overshooting can only be fixed by draining.' });
+      pred.cya = t.cya;
+    } else if(t.cya < r.cya) notes.push('Nothing lowers CYA except draining some water and refilling (about ' + Math.round((r.cya - t.cya) / r.cya * 100) + '% for this target).');
+  }
+  if(t.salt != null && r.salt != null && (sanitizer === 'salt' || r.salt != null) && inRange('salt', t.salt)){
+    if(t.salt > r.salt){
+      var dSalt = t.salt - r.salt; tooBig('salt', dSalt);
+      var saltRaw = scale * (dSalt / 1000) * 83.4;
+      doses.push({ key: 'salt', order: 5, label: 'Raise salt', productLabel: 'Pool salt',
+        logName: 'Salt', staged: false, amountRaw: saltRaw, amount: doseRound(saltRaw, 0.5), unit: 'lbs', bags: saltRaw / 40,
+        note: 'Turn the salt cell OFF while the salt dissolves, brush it around, and retest after 24 hours before adding more.' });
+      pred.salt = t.salt;
+    } else if(t.salt < r.salt) notes.push('Nothing lowers salt except draining some water and refilling (about ' + Math.round((r.salt - t.salt) / r.salt * 100) + '% for this target).');
+  }
+
+  // ---- 4. Chlorine last ----
+  var hasChlorine = false;
+  if(t.fc != null && r.fc != null && inRange('fc', t.fc)){
+    if(t.fc > r.fc){
+      var dFc = t.fc - r.fc; tooBig('fc', dFc);
+      var fcRaw = scale * dFc * 133.3 / chlorine.strength;
+      doses.push({ key: 'chlorine', order: 6, label: 'Raise free chlorine', productLabel: chlorine.label,
+        logName: 'Chlorine', staged: false, amountRaw: fcRaw, amount: doseRound(fcRaw, chlorine.unit === 'oz' ? 0.5 : 1), unit: chlorine.unit,
+        note: '' });
+      hasChlorine = true;
+      pred.fc = t.fc;
+      if(chlorine.cyaPerFc) pred.cya = (pred.cya != null ? pred.cya : 0) + dFc * chlorine.cyaPerFc;
+      if(chlorine.chPerFc) pred.ch = (pred.ch != null ? pred.ch : 0) + dFc * chlorine.chPerFc;
+    } else if(t.fc < r.fc) notes.push('No chemical lowers chlorine — it burns off on its own. Retest before swimming if it is high.');
+  }
+  if(hasAcid && hasChlorine) notes.push('Add the acid and the chlorine at different times and different spots in the pool — at least 30 minutes apart, pump running. Never mix chemicals together outside the pool.');
+
+  var shock = fcTargetsFor(r.cya, sanitizer).shock;
+  var noSwim = !!((t.fc != null && shock != null && t.fc > shock) || (t.ph != null && t.ph < 7.2));
+  if(noSwim) warnings.push('Do not swim: ' + ((t.fc != null && shock != null && t.fc > shock) ? 'the chlorine target is above shock level (' + doseFmt(shock) + ' ppm for this CYA)' : 'pH is below 7.2') + '.');
+  if(r.cya != null && r.cya > 90) warnings.push('CYA is over 90 — lower it with a partial drain instead of chasing chlorine higher.');
+
+  doses.sort(function(a, b){ return a.order - b.order; });
+  var lsiInput = function(x){ return { ph: x.ph, tempF: r.tempF, ch: x.ch, ta: x.ta, cya: x.cya, tds: r.tds, salt: x.salt, sanitizer: sanitizer }; };
+  return { blocked: null, doses: doses, notes: notes, warnings: warnings, predicted: pred,
+           lsiNow: computeLSI(lsiInput(r)), lsiAfter: computeLSI(lsiInput(pred)), noSwim: noSwim };
+}
+
+/* ---- Phase 29 wiring: visit-flow calculator ---- */
+var doseCalc = { bodies: [], bodyId: null, result: null, loadFailed: false };
+function doseBusinessDefaults(){
+  var d = (business && business.settings && business.settings.dosing) || {};
+  return {
+    chlorine: DOSE_CHLORINE_PRODUCTS[d.chlorine] ? d.chlorine : 'liquid125',
+    acid: DOSE_ACID_PRODUCTS[d.acid] ? d.acid : 'muriatic'
+  };
+}
+function calcBody(){
+  for(var i = 0; i < doseCalc.bodies.length; i++) if(doseCalc.bodies[i].id === doseCalc.bodyId) return doseCalc.bodies[i];
+  return null;
+}
+function currentCalcReadings(){
+  return { fc: num('ci-fc'), ph: num('ci-ph'), ta: num('ci-ta'), cya: num('ci-stab'), ch: num('ci-th'),
+           salt: num('ci-calc-saltnow'), tempF: num('ci-temp'), tds: num('ci-tds') };
+}
+function lsiChipHtml(res){
+  if(!res || !res.band) return '<span class="muted">Enter pH, alkalinity and hardness above to see the water balance (LSI).</span>';
+  var b = res.band;
+  return '<span class="statusdot" style="background:' + b.hex + '"></span> <strong>LSI ' + (res.lsi >= 0 ? '+' : '') + res.lsi.toFixed(2) + ' — ' + esc(b.symbol + ' ' + b.label) + '</strong>' +
+    (res.tdsEstimated ? ' <span class="muted">(TDS estimated)</span>' : '') +
+    (res.carbClamped ? ' <span class="muted">(alkalinity correction bottomed out — check CYA/TA)</span>' : '');
+}
+function updateCalcLsi(){
+  var el = $('ci-calc-lsi'); if(!el) return;
+  var body = calcBody();
+  var rd = currentCalcReadings();
+  rd.sanitizer = body ? body.sanitizer_type : null;
+  el.innerHTML = lsiChipHtml(computeLSI(rd));
+}
+function setCalcBody(id){
+  doseCalc.bodyId = id;
+  doseCalc.result = null;
+  var results = $('ci-calc-results'); if(results) results.innerHTML = '';
+  var msg = $('ci-calc-msg'); if(msg) msg.textContent = '';
+  var applyBtn = $('btn-calc-apply'); if(applyBtn) applyBtn.classList.add('hidden');
+  var body = calcBody();
+  var block = $('ci-calc-block'), main = $('ci-calc-main');
+  var showBlock = function(text){
+    block.classList.remove('hidden'); main.classList.add('hidden');
+    $('ci-calc-blockmsg').textContent = text;
+    var owner = !!me && me.role === 'owner';
+    $('ci-calc-volwrap').classList.toggle('hidden', !(owner && body && !doseCalc.loadFailed));
+    $('ci-calc-volwho').classList.toggle('hidden', owner || !body || doseCalc.loadFailed);
+  };
+  if(doseCalc.loadFailed){ showBlock('Could not load this pool\u2019s details — the calculator needs the pool\u2019s volume. Check your signal and reopen this visit.'); return; }
+  if(!body){ showBlock('This customer has no body of water on file yet, so there is no volume to dose against.'); return; }
+  if(body.volume_gallons == null){
+    showBlock('Add this pool\u2019s volume to calculate doses — every amount depends on it, so the calculator never guesses.');
+    return;
+  }
+  block.classList.add('hidden'); main.classList.remove('hidden');
+  // Targets pre-filled from the defaults (spec §5b); the tech can edit.
+  var tg = defaultDoseTargets(ci ? ci.customer : null, body, currentCalcReadings());
+  $('ci-t-fc').value = tg.fc != null ? doseFmt(tg.fc) : '';
+  $('ci-t-ph').value = tg.ph != null ? tg.ph : '';
+  $('ci-t-ta').value = tg.ta;
+  $('ci-t-ch').value = tg.ch;
+  $('ci-t-cya').value = tg.cya;
+  $('ci-t-salt').value = tg.salt != null ? tg.salt : '';
+  var isSalt = body.sanitizer_type === 'salt';
+  $('ci-t-salt-wrap').classList.toggle('hidden', !isSalt);
+  $('ci-saltnow-wrap').classList.toggle('hidden', !isSalt);
+  var defs = doseBusinessDefaults();
+  $('ci-calc-chlorine').value = defs.chlorine;
+  $('ci-calc-acid').value = defs.acid;
+  updateCalcLsi();
+}
+function initDoseCalc(customer){
+  doseCalc = { bodies: [], bodyId: null, result: null, loadFailed: false };
+  var sel = $('ci-calc-body'); if(sel) sel.innerHTML = '';
+  if(!customer || !navigator.onLine){ doseCalc.loadFailed = true; setCalcBody(null); return; }
+  sb.from('bodies_of_water').select('*').eq('customer_id', customer.id).order('name').then(function(r){
+    if(!ci || ci.customer !== customer) return;
+    doseCalc.bodies = (r && r.data) || [];
+    doseCalc.loadFailed = !!(r && r.error);
+    var s = $('ci-calc-body');
+    if(s) s.innerHTML = doseCalc.bodies.map(function(b){ return '<option value="' + b.id + '">' + esc(b.name) + '</option>'; }).join('');
+    var pick = doseCalc.bodies.filter(function(b){ return b.id === customer._bodyId; })[0] || doseCalc.bodies[0] || null;
+    if(s && pick) s.value = pick.id;
+    setCalcBody(pick ? pick.id : null);
+  }).catch(function(){
+    if(!ci || ci.customer !== customer) return;
+    doseCalc.loadFailed = true; setCalcBody(null);
+  });
+}
+// Results renderer (pure apart from esc — exercised in the harness).
+function doseResultsHtml(res){
+  if(!res) return '';
+  if(res.blocked === 'novolume') return '<p class="muted">Add this pool\u2019s volume to calculate doses.</p>';
+  var h = '';
+  (res.warnings || []).forEach(function(w){ h += '<div class="err" style="display:block">' + esc(w) + '</div>'; });
+  if(res.lsiNow) h += '<p>Now: ' + lsiChipHtml(res.lsiNow) + '</p>';
+  if(!res.doses.length && !(res.notes || []).length) h += '<p class="muted">Everything is already at its target — no doses needed.</p>';
+  (res.doses || []).forEach(function(d){
+    h += '<div class="stepitem"><span style="flex:1"><strong>' + esc(d.label) + '</strong> — ' + esc(d.productLabel) + ': <strong>' + esc(doseFmt(d.amount)) + ' ' + esc(d.unit) + '</strong>' +
+      (d.bags ? ' (about ' + doseFmt(d.bags) + ' × 40-lb bags)' : '') +
+      (d.staged ? ' total, added in stages' : '') +
+      (d.note ? '<br><span class="muted">' + esc(d.note) + '</span>' : '') + '</span></div>';
+  });
+  (res.notes || []).forEach(function(n){ h += '<p class="muted">' + esc(n) + '</p>'; });
+  if(res.predicted){
+    var p = res.predicted;
+    var bits = [];
+    if(p.fc != null) bits.push('Chlorine ' + doseFmt(p.fc));
+    if(p.ph != null) bits.push('pH ' + doseFmt(p.ph));
+    if(p.ta != null) bits.push('Alkalinity ' + Math.round(p.ta));
+    if(p.ch != null) bits.push('Hardness ' + Math.round(p.ch));
+    if(p.cya != null) bits.push('Stabilizer ' + Math.round(p.cya));
+    if(p.salt != null) bits.push('Salt ' + Math.round(p.salt));
+    if(bits.length) h += '<p><strong>After these doses:</strong> ' + esc(bits.join(' · ')) + '</p>';
+    if(res.lsiAfter) h += '<p>Predicted balance: ' + lsiChipHtml(res.lsiAfter) + '</p>';
+  }
+  if(res.noSwim) h += '<div class="err" style="display:block">Do not swim until the water is retested in range.</div>';
+  return h;
+}
+function runDoseCalc(){
+  var body = calcBody(); if(!body) return;
+  var targets = { fc: num('ci-t-fc'), ph: num('ci-t-ph'), ta: num('ci-t-ta'), ch: num('ci-t-ch'), cya: num('ci-t-cya'), salt: num('ci-t-salt') };
+  var res = computeDoses({ volume: body.volume_gallons, sanitizer: body.sanitizer_type,
+    readings: currentCalcReadings(), targets: targets,
+    products: { chlorine: $('ci-calc-chlorine').value, acid: $('ci-calc-acid').value } });
+  doseCalc.result = res;
+  $('ci-calc-results').innerHTML = doseResultsHtml(res);
+  $('ci-calc-msg').textContent = '';
+  var anyApply = (res.doses || []).some(function(d){ return d.logName && !d.staged && d.amount > 0; });
+  $('btn-calc-apply').classList.toggle('hidden', !anyApply);
+}
+// One tap: the chosen amounts land in the Chemicals added fields
+// (known chemicals in their own fields, the rest in the custom row
+// or ci.extraChemicals — the same places fillChemicalFields reads),
+// editable there, and saved by the normal Save details / Check Out
+// flush. The calculator never saves anything by itself.
+function applyDoseCalc(){
+  var res = doseCalc.result; if(!res || !ci) return;
+  var applied = [], staged = [];
+  var setField = function(prefix, d){
+    $(prefix + '-amt').value = doseFmt(d.amount);
+    $(prefix + '-unit').value = d.unit;
+  };
+  (res.doses || []).forEach(function(d){
+    if(!(d.amount > 0) || !d.logName) return;
+    if(d.staged){ staged.push(d.label); return; }
+    if(d.logName === 'Acid') setField('ci-chem-acid', d);
+    else if(d.logName === 'Chlorine') setField('ci-chem-chlorine', d);
+    else if(d.logName === 'Alkalinity increaser') setField('ci-chem-alk', d);
+    else {
+      var cn = $('ci-chem-custom-name').value.trim();
+      if(!cn || cn === d.logName){
+        $('ci-chem-custom-name').value = d.logName;
+        $('ci-chem-custom-amt').value = doseFmt(d.amount);
+        $('ci-chem-custom-unit').value = d.unit;
+      } else {
+        ci.extraChemicals = (ci.extraChemicals || []).filter(function(x){ return x.name !== d.logName; });
+        ci.extraChemicals.push({ name: d.logName, amount: d.amount, unit: d.unit });
+      }
+    }
+    applied.push(d.logName);
+  });
+  var msg = $('ci-calc-msg');
+  if(msg) msg.textContent = applied.length
+    ? 'Added to Chemicals added below: ' + applied.join(', ') + '. Check the amounts, then Save details or Check Out as usual.' + (staged.length ? ' (' + staged.join(', ') + ' not added — those are added in stages at the pool.)' : '')
+    : 'Nothing to add.';
+}
+
+$('ci-calc-body').addEventListener('change', function(){ setCalcBody($('ci-calc-body').value); });
+$('btn-calc-run').addEventListener('click', runDoseCalc);
+$('btn-calc-apply').addEventListener('click', applyDoseCalc);
+$('btn-calc-vol-save').addEventListener('click', function(){
+  var body = calcBody(); if(!body) return;
+  var g = num('ci-calc-volume');
+  if(!(g > 0)){ showErr('ci-calc-volerr', 'Enter the pool\u2019s volume in gallons.'); return; }
+  saveBodyDetails(body.id, { volume_gallons: Math.round(g) }).then(function(r){
+    if(r && r.error){ showErr('ci-calc-volerr', 'Could not save the volume: ' + (r.error.message || 'try again.')); return; }
+    body.volume_gallons = Math.round(g);
+    showErr('ci-calc-volerr', '');
+    setCalcBody(body.id);
+  });
+});
+// Live LSI: recompute as readings are typed (display only).
+['ci-ph', 'ci-ta', 'ci-th', 'ci-stab', 'ci-temp', 'ci-tds', 'ci-fc'].forEach(function(id){
+  var el = $(id);
+  if(el) el.addEventListener('input', function(){ if(ci && !$('ci-calc-main').classList.contains('hidden')) updateCalcLsi(); });
+});
+
+/* ---- Phase 29: body facts (volume / surface / sanitizer) ---- */
+// Owner-only write, enforced here AND by the bow_write RLS policy
+// (phase29.sql). Techs never reach a write: the UI hides the
+// controls and this function refuses before any database call.
+function saveBodyDetails(bodyId, patch){
+  if(!me || me.role !== 'owner') return Promise.resolve({ error: { message: 'Only the business owner can change a pool\u2019s volume, surface or sanitizer type.' }, refused: true });
+  return sb.from('bodies_of_water').update(patch).eq('id', bodyId);
+}
+var bodyEditId = null;
+var BODY_SURFACES = [['plaster', 'Plaster'], ['vinyl', 'Vinyl'], ['fiberglass', 'Fiberglass'], ['pebble', 'Pebble'], ['other', 'Other']];
+var BODY_SANITIZERS = [['chlorine', 'Chlorine'], ['salt', 'Salt (saltwater generator)']];
+function bodyOptionLabel(list, v){
+  for(var i = 0; i < list.length; i++) if(list[i][0] === v) return list[i][1];
+  return v || '';
+}
+function bodyFactsText(b){
+  var bits = [];
+  bits.push(b.volume_gallons != null ? Number(b.volume_gallons).toLocaleString('en-US') + ' gal' : 'volume not set');
+  if(b.surface_type) bits.push(bodyOptionLabel(BODY_SURFACES, b.surface_type));
+  if(b.sanitizer_type) bits.push(bodyOptionLabel(BODY_SANITIZERS, b.sanitizer_type));
+  return bits.join(' · ');
+}
+function bodySelectOptions(list, v){
+  return '<option value="">Not set</option>' + list.map(function(o){
+    return '<option value="' + o[0] + '"' + (o[0] === v ? ' selected' : '') + '>' + o[1] + '</option>';
+  }).join('');
 }
 
 function saveDetailsOnline(visitId, details, photoBlobs, removedPhotos){
@@ -3395,6 +3879,7 @@ function openCustomerDetail(c){
   });
   renderDetailDueItems(c);
   renderDetailBodies();
+  renderDetailCalc(c);
   renderDetailEquipment();
   renderDetailHistory();
   renderDetailDashboard(c);
@@ -3467,16 +3952,71 @@ function renderCiDueItems(customer){
 function renderDetailBodies(){
   if(!detailCustomer) return;
   sb.from('bodies_of_water').select('*').eq('customer_id', detailCustomer.id).order('name').then(function(r){
+    if(!detailCustomer) return;
     var list = r.data || [];
+    var isOwner = me.role === 'owner';
     $('cd-bodies').innerHTML = list.map(function(b){
-      return '<div class="stepitem"><span style="flex:1">' + esc(b.name) + '</span>' +
-        (me.role === 'owner' ? '<button class="ghost small" data-bodydel="' + b.id + '">Remove</button>' : '') + '</div>';
+      var head = '<div class="stepitem"><span style="flex:1">' + esc(b.name) + '<br><span class="muted">' + esc(bodyFactsText(b)) + '</span></span>' +
+        (isOwner ? '<button class="ghost small" data-bodyedit="' + b.id + '">Edit</button>' +
+                   '<button class="ghost small" data-bodydel="' + b.id + '">Remove</button>' : '') + '</div>';
+      if(!isOwner || bodyEditId !== b.id) return head;
+      // Owner edit form: volume (with estimator), surface, sanitizer.
+      // These are permanent pool facts — employer-only (saveBodyDetails
+      // + bow_write RLS both enforce it).
+      return head +
+      '<div class="card" style="margin:8px 0;">' +
+        '<label>Volume (gallons)</label>' +
+        '<input id="bd-vol" type="number" inputmode="numeric" placeholder="e.g. 15000" value="' + (b.volume_gallons != null ? esc(b.volume_gallons) : '') + '">' +
+        '<label>Estimate from size</label>' +
+        '<div class="grid3">' +
+          '<div><label>Shape</label><select id="bd-shape"><option value="rectangle">Rectangle</option><option value="round">Round</option><option value="oval">Oval</option><option value="kidney">Kidney</option></select></div>' +
+          '<div><label>Length / diameter (ft)</label><input id="bd-a" type="number" step="0.1" inputmode="decimal"></div>' +
+          '<div><label>Width (ft)</label><input id="bd-b" type="number" step="0.1" inputmode="decimal"></div>' +
+          '<div><label>Avg depth (ft)</label><input id="bd-d" type="number" step="0.1" inputmode="decimal"></div>' +
+        '</div>' +
+        '<div class="rowbtns"><button class="ghost small" id="btn-bd-est">Estimate volume</button></div>' +
+        '<p class="muted">An estimate — a water meter fill or the builder\u2019s spec beats it when you have one.</p>' +
+        '<div class="grid2">' +
+          '<div><label>Surface</label><select id="bd-surface">' + bodySelectOptions(BODY_SURFACES, b.surface_type) + '</select></div>' +
+          '<div><label>Sanitizer</label><select id="bd-sanitizer">' + bodySelectOptions(BODY_SANITIZERS, b.sanitizer_type) + '</select></div>' +
+        '</div>' +
+        '<div class="err" id="bd-err"></div>' +
+        '<div class="rowbtns"><button class="primary" data-bodysave="' + b.id + '">Save pool details</button>' +
+        '<button class="ghost" id="btn-bd-cancel">Cancel</button></div>' +
+      '</div>';
     }).join('') || '<p class="muted">None yet.</p>';
-    $('btn-body-add').classList.toggle('hidden', me.role !== 'owner');
-    $('cd-body-new').classList.toggle('hidden', me.role !== 'owner');
+    $('btn-body-add').classList.toggle('hidden', !isOwner);
+    $('cd-body-new').classList.toggle('hidden', !isOwner);
     Array.prototype.forEach.call(document.querySelectorAll('[data-bodydel]'), function(btn){
       btn.addEventListener('click', function(){
         sb.from('bodies_of_water').delete().eq('id', btn.getAttribute('data-bodydel')).then(renderDetailBodies);
+      });
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-bodyedit]'), function(btn){
+      btn.addEventListener('click', function(){ bodyEditId = btn.getAttribute('data-bodyedit'); renderDetailBodies(); });
+    });
+    var cancel = $('btn-bd-cancel');
+    if(cancel) cancel.addEventListener('click', function(){ bodyEditId = null; renderDetailBodies(); });
+    var est = $('btn-bd-est');
+    if(est) est.addEventListener('click', function(){
+      var g = estimateGallons($('bd-shape').value, parseFloat($('bd-a').value), parseFloat($('bd-b').value), parseFloat($('bd-d').value));
+      if(g) $('bd-vol').value = g;
+      else showErr('bd-err', 'Enter the size and average depth to estimate the volume.');
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-bodysave]'), function(btn){
+      btn.addEventListener('click', function(){
+        var vRaw = $('bd-vol').value.trim();
+        var patch = {
+          volume_gallons: vRaw === '' ? null : Math.round(parseFloat(vRaw)),
+          surface_type: $('bd-surface').value || null,
+          sanitizer_type: $('bd-sanitizer').value || null
+        };
+        if(patch.volume_gallons != null && !(patch.volume_gallons > 0)){ showErr('bd-err', 'Volume must be a positive number of gallons.'); return; }
+        saveBodyDetails(btn.getAttribute('data-bodysave'), patch).then(function(r){
+          if(r && r.error){ showErr('bd-err', 'Could not save: ' + (r.error.message || 'try again.')); return; }
+          bodyEditId = null;
+          renderDetailBodies();
+        });
       });
     });
   });
@@ -3489,6 +4029,36 @@ $('btn-body-add').addEventListener('click', function(){
     renderDetailBodies();
   });
 });
+// Phase 29: customer-detail dosing summary — the latest recorded
+// readings with their LSI, and a door into the full calculator in
+// the visit view (which opens on this customer).
+function renderDetailCalc(c){
+  var el = $('cd-calc-latest');
+  if(!el) return;
+  el.innerHTML = '<p class="muted">Loading the latest readings…</p>';
+  Promise.all([
+    sb.from('visits').select('ph, fc, ta, th, stabilizer, temp, tds, started_at').eq('customer_id', c.id)
+      .not('ph', 'is', null).order('started_at', { ascending: false }).limit(1)
+      .then(function(r){ return (r && r.data && r.data[0]) || null; }, function(){ return null; }),
+    sb.from('bodies_of_water').select('sanitizer_type, volume_gallons').eq('customer_id', c.id).order('name').limit(1)
+      .then(function(r){ return (r && r.data && r.data[0]) || null; }, function(){ return null; })
+  ]).then(function(res){
+    if(!detailCustomer || detailCustomer.id !== c.id) return;
+    var v = res[0], body = res[1];
+    if(!v){ el.innerHTML = '<p class="muted">No readings recorded yet — the calculator works from the readings entered on a visit.</p>'; return; }
+    var lsi = computeLSI({ ph: v.ph, ta: v.ta, ch: v.th, cya: v.stabilizer, tempF: v.temp, tds: v.tds, sanitizer: body ? body.sanitizer_type : null });
+    var bits = [];
+    if(v.fc != null) bits.push('Chlorine ' + esc(v.fc));
+    if(v.ph != null) bits.push('pH ' + esc(v.ph));
+    if(v.ta != null) bits.push('Alkalinity ' + esc(v.ta));
+    if(v.th != null) bits.push('Hardness ' + esc(v.th));
+    if(v.stabilizer != null) bits.push('Stabilizer ' + esc(v.stabilizer));
+    el.innerHTML = '<p class="muted">Latest readings (' + esc(new Date(v.started_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })) + '): ' + bits.join(' · ') + '</p>' +
+      (lsi ? '<p>' + lsiChipHtml(lsi) + '</p>' : '<p class="muted">Not enough readings for a balance (LSI) yet — it needs pH, alkalinity and hardness.</p>') +
+      (body && body.volume_gallons == null ? '<p class="muted">No volume set for this pool yet — the calculator needs it before it can work out doses.</p>' : '');
+  }).catch(function(){ if(el) el.innerHTML = '<p class="muted">Could not load the latest readings.</p>'; });
+}
+$('btn-cd-calc').addEventListener('click', function(){ if(detailCustomer) openCheckin(detailCustomer); });
 function renderDetailEquipment(){
   if(!detailCustomer) return;
   sb.from('equipment').select('*').eq('customer_id', detailCustomer.id).then(function(r){
@@ -5055,7 +5625,7 @@ function renderDefaults(){
   // themselves are disabled for anyone who is not the owner.
   ['sd-phmin','sd-phmax','sd-orpmin','sd-orpmax'].forEach(function(id){ $(id).disabled = me.role !== 'owner'; });
 }
-var SETTINGS_ERR_FOR_OK = { 'sd-ok': 'sd-err', 'types-ok': 'types-err', 'cov-ok': 'cov-view-err' };
+var SETTINGS_ERR_FOR_OK = { 'sd-ok': 'sd-err', 'types-ok': 'types-err', 'cov-ok': 'cov-view-err', 'dose-ok': 'dose-err' };
 function saveSettings(patch, okId){
   var settings = Object.assign({}, (business && business.settings) || {}, patch);
   return sb.from('businesses').update({ settings: settings }).eq('id', me.business_id).then(function(r){
@@ -5069,6 +5639,24 @@ $('btn-defaults-save').addEventListener('click', function(){
     ph_min: numOr('sd-phmin', 7.2), ph_max: numOr('sd-phmax', 7.8),
     orp_min: numOr('sd-orpmin', 800), orp_max: numOr('sd-orpmax', 850)
   } }, 'sd-ok');
+});
+/* Phase 29: dosing calculator defaults (owner-set default products;
+   techs can still pick a different product on the dose screen). */
+function renderDoseDefaults(){
+  var d = doseBusinessDefaults();
+  var ch = $('sd-dose-chlorine'), ac = $('sd-dose-acid');
+  if(ch) ch.value = d.chlorine;
+  if(ac) ac.value = d.acid;
+  var btn = $('btn-dose-save');
+  if(btn) btn.classList.toggle('hidden', me.role !== 'owner');
+  if(ch) ch.disabled = me.role !== 'owner';
+  if(ac) ac.disabled = me.role !== 'owner';
+}
+$('btn-dose-save').addEventListener('click', function(){
+  saveSettings({ dosing: {
+    chlorine: $('sd-dose-chlorine').value,
+    acid: $('sd-dose-acid').value
+  } }, 'dose-ok');
 });
 function renderTypes(){
   editTypes = ((business && business.settings && business.settings.service_types) || []).slice();

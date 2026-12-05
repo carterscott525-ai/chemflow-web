@@ -262,6 +262,56 @@
         </div>
         <p class="muted" id="ci-prefill-note"></p>
       </div>
+      <div class="card" id="ci-calc-card">
+        <h3>Dosing calculator</h3>
+        <p class="muted">Optional — it works out chemical amounts from the readings above and this pool's volume. Nothing here has to be filled in.</p>
+        <label>Body of water</label>
+        <select id="ci-calc-body"></select>
+        <div id="ci-calc-block" class="hidden">
+          <p id="ci-calc-blockmsg"></p>
+          <div id="ci-calc-volwrap" class="hidden">
+            <label>Volume (gallons)</label>
+            <div class="stepitem">
+              <input id="ci-calc-volume" type="number" inputmode="numeric" placeholder="e.g. 15000">
+              <button class="ghost small" id="btn-calc-vol-save">Save volume</button>
+            </div>
+            <div class="err" id="ci-calc-volerr"></div>
+            <p class="muted">Not sure of the volume? The customer's page has a size estimator under Bodies of water.</p>
+          </div>
+          <p class="muted hidden" id="ci-calc-volwho">Ask the business owner to add this pool's volume — owners set it on the customer's page, under Bodies of water.</p>
+        </div>
+        <div id="ci-calc-main" class="hidden">
+          <div id="ci-calc-lsi" style="margin:8px 0;"></div>
+          <div class="grid3">
+            <div><label>Target chlorine</label><input id="ci-t-fc" type="number" step="0.1" inputmode="decimal"></div>
+            <div><label>Target pH</label><input id="ci-t-ph" type="number" step="0.1" inputmode="decimal"></div>
+            <div><label>Target alkalinity</label><input id="ci-t-ta" type="number" inputmode="numeric"></div>
+            <div><label>Target hardness</label><input id="ci-t-ch" type="number" inputmode="numeric"></div>
+            <div><label>Target stabilizer</label><input id="ci-t-cya" type="number" inputmode="numeric"></div>
+            <div id="ci-saltnow-wrap"><label>Salt now (ppm)</label><input id="ci-calc-saltnow" type="number" inputmode="numeric"></div>
+            <div id="ci-t-salt-wrap"><label>Target salt</label><input id="ci-t-salt" type="number" inputmode="numeric"></div>
+          </div>
+          <div class="grid2">
+            <div><label>Chlorine product</label><select id="ci-calc-chlorine">
+              <option value="liquid125">Liquid chlorine 12.5%</option>
+              <option value="liquid10">Liquid chlorine 10%</option>
+              <option value="calhypo65">Cal-hypo 65%</option>
+              <option value="calhypo73">Cal-hypo 73%</option>
+              <option value="dichlor56">Dichlor 56%</option>
+              <option value="dichlor62">Dichlor 62%</option>
+              <option value="trichlor">Trichlor 90%</option>
+            </select></div>
+            <div><label>Acid product</label><select id="ci-calc-acid">
+              <option value="muriatic">Muriatic acid 31.45%</option>
+              <option value="dryacid">Dry acid 93%</option>
+            </select></div>
+          </div>
+          <div class="rowbtns"><button class="primary" id="btn-calc-run">Calculate doses</button></div>
+          <div id="ci-calc-results"></div>
+          <div class="ok" id="ci-calc-msg"></div>
+          <div class="rowbtns"><button class="primary hidden" id="btn-calc-apply">Add these amounts to Chemicals added</button></div>
+        </div>
+      </div>
       <div class="card">
         <h3>Chemicals added</h3>
         <div class="grid2">
@@ -510,6 +560,12 @@
         </div>
       </div>
       <div class="card">
+        <h3>Dosing calculator</h3>
+        <div id="cd-calc-latest"></div>
+        <div class="rowbtns"><button class="ghost" id="btn-cd-calc">Open the dosing calculator</button></div>
+        <p class="muted">The calculator opens in the visit view, using the readings entered there and the pool's volume.</p>
+      </div>
+      <div class="card">
         <h3>Equipment</h3>
         <div id="cd-equipment"></div>
       </div>
@@ -617,6 +673,28 @@
         <button class="primary" id="btn-defaults-save">Save defaults</button>
         <div class="ok" id="sd-ok"></div>
         <div class="err" id="sd-err"></div>
+      </div>
+      <div class="card owner-card">
+        <h3>Dosing defaults</h3>
+        <p class="muted">The products the dosing calculator starts with for every pool. Technicians can still pick a different product on the calculator itself.</p>
+        <div class="grid2">
+          <div><label>Chlorine product</label><select id="sd-dose-chlorine">
+            <option value="liquid125">Liquid chlorine 12.5%</option>
+            <option value="liquid10">Liquid chlorine 10%</option>
+            <option value="calhypo65">Cal-hypo 65%</option>
+            <option value="calhypo73">Cal-hypo 73%</option>
+            <option value="dichlor56">Dichlor 56%</option>
+            <option value="dichlor62">Dichlor 62%</option>
+            <option value="trichlor">Trichlor 90%</option>
+          </select></div>
+          <div><label>Acid product</label><select id="sd-dose-acid">
+            <option value="muriatic">Muriatic acid 31.45%</option>
+            <option value="dryacid">Dry acid 93%</option>
+          </select></div>
+        </div>
+        <button class="primary" id="btn-dose-save">Save dosing defaults</button>
+        <div class="ok" id="dose-ok"></div>
+        <div class="err" id="dose-err"></div>
       </div>
       <div class="card owner-card">
         <h3>Service types</h3>
