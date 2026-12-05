@@ -2227,6 +2227,33 @@ Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), 
   b.addEventListener('click', function(){ setOfficeSection(b.getAttribute('data-office')); });
 });
 
+/* Phase 23: Office empty-state copy is role-aware. Only the
+   employer/owner can approve quotes, add jobs, create invoices,
+   or record equipment (the create forms are owner-only in
+   fillOfficeForms and the writes are owner-only in RLS), so a
+   tech must never see an empty state that tells them to do one
+   of those things — they get a neutral "your employer handles
+   this" version instead. Pure (harness-exercised). */
+function officeEmptyText(section, role){
+  var owner = role === 'owner';
+  if(section === 'jobs') return owner
+    ? 'No jobs yet. Approve a quote or add one above.'
+    : "No jobs assigned to you yet — your employer creates jobs by approving quotes, and they'll show up here.";
+  if(section === 'quotes') return owner
+    ? 'No quotes yet.'
+    : 'No quotes yet — your employer creates quotes.';
+  if(section === 'invoices') return owner
+    ? 'No invoices yet.'
+    : 'No invoices yet — your employer handles invoices.';
+  if(section === 'equipment') return owner
+    ? 'No equipment yet.'
+    : 'No equipment yet — your employer records equipment.';
+  if(section === 'detailEquipment') return owner
+    ? 'No equipment recorded. Add it in Office → Equipment.'
+    : 'No equipment recorded.';
+  return '';
+}
+
 /* ----- quotes ----- */
 /* Phase 17: a quote can carry a SERVICE PLAN — technician,
    service day, frequency, start/end dates. The employer forwards
@@ -2415,7 +2442,7 @@ function buildQuoteTechFilter(){
 }
 function drawQuotesList(){
   var listEl = $('quotes-list');
-  if(!quotesListCache.length){ listEl.innerHTML = '<div class="card"><p class="muted">No quotes yet.</p></div>'; return; }
+  if(!quotesListCache.length){ listEl.innerHTML = '<div class="card"><p class="muted">' + esc(officeEmptyText('quotes', me.role)) + '</p></div>'; return; }
   var f = currentQuoteFilters();
   var list = quotesListCache.filter(function(q){ return quoteMatchesFilters(q, f); });
   if(!list.length){ listEl.innerHTML = '<div class="card"><p class="muted">No quotes match.</p></div>'; return; }
@@ -2655,7 +2682,7 @@ function renderJobs(){
     var invoiceJobIds = {};
     ((res[1] && res[1].data) || []).forEach(function(i){ invoiceJobIds[i.job_id] = true; });
     if(r.error){ $('jobs-list').innerHTML = '<div class="card"><p class="muted">Could not load jobs (offline?).</p></div>'; return; }
-    if(!list.length){ $('jobs-list').innerHTML = '<div class="card"><p class="muted">No jobs yet. Approve a quote or add one above.</p></div>'; return; }
+    if(!list.length){ $('jobs-list').innerHTML = '<div class="card"><p class="muted">' + esc(officeEmptyText('jobs', me.role)) + '</p></div>'; return; }
     var rank = { in_progress: 0, scheduled: 1, completed: 2, cancelled: 3 };
     list.sort(function(a, b){ return (rank[a.status] - rank[b.status]) || String(a.scheduled_date || '9999').localeCompare(String(b.scheduled_date || '9999')); });
     $('jobs-list').innerHTML = list.map(function(j){ return jobCard(j, invoiceJobIds); }).join('');
@@ -2709,7 +2736,7 @@ function renderInvoices(){
     var unpaid = list.filter(function(i){ return i.status === 'unpaid'; });
     var total = unpaid.reduce(function(s, i){ return s + parseFloat(i.amount || 0); }, 0);
     var html = '<div class="card"><h3>Unpaid: ' + money(total) + '</h3><div class="muted">' + unpaid.length + ' unpaid invoice(s)</div></div>';
-    if(!list.length) html += '<div class="card"><p class="muted">No invoices yet.</p></div>';
+    if(!list.length) html += '<div class="card"><p class="muted">' + esc(officeEmptyText('invoices', me.role)) + '</p></div>';
     html += list.map(function(i){
       var acts = '';
       if(me.role === 'owner'){
@@ -2810,7 +2837,7 @@ function renderEquipment(){
   sb.from('equipment').select('*').eq('business_id', me.business_id).then(function(r){
     var list = r.data || [];
     if(r.error){ $('equip-list').innerHTML = '<div class="card"><p class="muted">Could not load equipment (offline?).</p></div>'; return; }
-    if(!list.length){ $('equip-list').innerHTML = '<div class="card"><p class="muted">No equipment yet.</p></div>'; return; }
+    if(!list.length){ $('equip-list').innerHTML = '<div class="card"><p class="muted">' + esc(officeEmptyText('equipment', me.role)) + '</p></div>'; return; }
     list.sort(function(a, b){
       var da = dueInfo(a).days, db = dueInfo(b).days;
       return (da == null ? 9999 : da) - (db == null ? 9999 : db);
@@ -2986,7 +3013,7 @@ function renderDetailEquipment(){
     $('cd-equipment').innerHTML = list.map(function(eq){
       var d = dueInfo(eq);
       return '<div class="stepitem"><span style="flex:1">' + esc(eq.name) + (eq.kind ? ' · ' + esc(eq.kind) : '') + '</span><span class="chip ' + d.cls + '">' + esc(d.label) + '</span></div>';
-    }).join('') || '<p class="muted">No equipment recorded. Add it in Office → Equipment.</p>';
+    }).join('') || '<p class="muted">' + esc(officeEmptyText('detailEquipment', me.role)) + '</p>';
   });
 }
 function renderDetailHistory(){
@@ -3695,6 +3722,13 @@ function drawProbeAlerts(){
 //       Phase 9 sweep: fetchProbeStatuses stashes each fetched
 //       customer's array in deviceNotifCache and the settle hook
 //       rebuilds this feed. No second fetch path.
+//   (c) Coverage (Phase 23) — coverageNotifItems below turns
+//       coverage_requests + coverage_candidates into feed items
+//       (offered to me / needs the employer's decision / my
+//       request accepted, approved, or denied), so coverage gets
+//       the same unseen-count badge as everything else instead of
+//       sitting silently in the Coverage tab. Tapping one opens
+//       the Coverage tab.
 //   (b) Service due / overdue — computed here from customers +
 //       visits. A pool's due date D is the most recent date
 //       ≤ today whose weekday is the customer's service_day
@@ -4101,6 +4135,144 @@ function renderQuoteReminders(){
     });
   });
 }
+/* ---------------- Phase 23: coverage in the feed ----------------
+   Pure item generator (harness-exercised). Inputs are plain data
+   so it can be eval'd in Node: the business's coverage requests
+   and candidate rows, the caller's membership ids, their role,
+   the business coverage mode (business.settings.coverage_auto /
+   coverage_auto_techs — the same settings covAccept reads), name
+   maps, nowMs, and the feed's recency window in days.
+   Item ids are stable per request + state (cov:<id>:<state>), so
+   the seen-set badges each state exactly once.
+   States:
+     offered  — I am a candidate with status 'notified' on an
+                OPEN request (declined/accepted candidates and
+                non-open requests get nothing).
+     pending  — I am the owner and the request sits in the
+                employer section of renderCoverage: status
+                'pending_approval' (Approve/Deny) or 'open'
+                (direct-assign). An auto-approved request is
+                already 'approved', so it never fires this — no
+                decision is needed in auto modes for it.
+     accepted — I am the requester and a tech has accepted
+                (status 'pending_approval', accepted_by someone
+                else). An auto-approved accept skips this state
+                and lands on 'approved' instead.
+     approved / denied — I am the requester and the employer (or
+                an auto rule) decided, recently (decided_at, else
+                created_at, within windowDays). Older outcomes and
+                cancelled requests produce nothing. */
+function coverageNotifItems(opts){
+  opts = opts || {};
+  var my = {};
+  (opts.myIds || []).forEach(function(id){ if(id) my[id] = true; });
+  var isOwner = opts.role === 'owner';
+  var nowMs = opts.nowMs != null ? opts.nowMs : Date.now();
+  var windowMs = (opts.windowDays || 30) * 86400000;
+  var custName = function(id){ return (opts.customerNames && opts.customerNames[id]) || 'A customer'; };
+  var profName = function(id){ return (opts.profileNames && opts.profileNames[id]) || 'A tech'; };
+  var tms = function(v){ var t = v ? Date.parse(v) : NaN; return isNaN(t) ? 0 : t; };
+  var candByReq = {};
+  (opts.candidates || []).forEach(function(c){
+    if(!c || !c.request_id) return;
+    (candByReq[c.request_id] = candByReq[c.request_id] || []).push(c);
+  });
+  var items = [];
+  (opts.requests || []).forEach(function(req){
+    if(!req || req.status === 'cancelled') return;
+    var base = {
+      requestId: req.id, customerId: req.customer_id,
+      customerName: custName(req.customer_id), serviceDate: req.service_date,
+      requesterId: req.requester_id, requesterName: profName(req.requester_id),
+      acceptedById: req.accepted_by || null,
+      acceptedByName: req.accepted_by ? profName(req.accepted_by) : ''
+    };
+    var push = function(state, time){
+      items.push(Object.assign({}, base, { id: 'cov:' + req.id + ':' + state, state: state, time: time || 0 }));
+    };
+    // (a) offered to me as a candidate
+    var myCand = (candByReq[req.id] || []).filter(function(c){ return my[c.tech_id]; })[0];
+    if(req.status === 'open' && myCand && myCand.status === 'notified'){
+      push('offered', tms(req.created_at));
+    }
+    // (b) employer decision needed — mirrors renderCoverage's
+    // employer section (pending_approval + open, all modes).
+    if(isOwner && (req.status === 'pending_approval' || req.status === 'open')){
+      push('pending', tms(req.created_at));
+    }
+    // (c) requester outcomes
+    if(my[req.requester_id]){
+      if(req.status === 'pending_approval' && req.accepted_by && !my[req.accepted_by]){
+        push('accepted', tms(req.decided_at) || tms(req.created_at));
+      }
+      if(req.status === 'approved' || req.status === 'denied'){
+        var decidedMs = tms(req.decided_at) || tms(req.created_at);
+        if(decidedMs && (nowMs - decidedMs) <= windowMs) push(req.status, decidedMs);
+      }
+    }
+  });
+  return items;
+}
+// One extra query set for the feed (requests + candidates +
+// customer names, the loadCoverage pattern) — never per-item,
+// and any failure degrades to no coverage items so the rest of
+// the feed still builds.
+function loadCoverageNotifData(){
+  if(!me) return Promise.resolve(null);
+  return Promise.all([
+    sb.from('coverage_requests').select('*').eq('business_id', me.business_id)
+      .then(function(r){ return r.data || []; }, function(){ return []; }),
+    sb.from('coverage_candidates').select('*')
+      .then(function(r){ return r.data || []; }, function(){ return []; }),
+    sb.from('customers').select('id, name').eq('business_id', me.business_id)
+      .then(function(r){ return r.data || []; }, function(){ return []; })
+  ]).then(function(res){
+    var ids = {};
+    res[0].forEach(function(r){ ids[r.id] = true; });
+    var customerNames = {};
+    customersCache.forEach(function(c){ customerNames[c.id] = c.name; });
+    res[2].forEach(function(c){ customerNames[c.id] = c.name; });
+    var profileNames = {};
+    Object.keys(profilesMap).forEach(function(id){
+      var p = profilesMap[id];
+      profileNames[id] = p.name || p.email || 'A tech';
+    });
+    return {
+      requests: res[0],
+      candidates: res[1].filter(function(c){ return ids[c.request_id]; }),
+      customerNames: customerNames, profileNames: profileNames
+    };
+  }).catch(function(){ return null; });
+}
+// Feed-item text for one coverage item (display only; the pure
+// generator above decides presence and ids).
+function coverageFeedItem(ci){
+  var cust = customersCache.filter(function(x){ return x.id === ci.customerId; })[0]
+    || { id: ci.customerId, name: ci.customerName };
+  var when = fmtServiceDate(ci.serviceDate);
+  var line1 = '', line2 = when, chipWarn = false;
+  if(ci.state === 'offered'){
+    line1 = ci.requesterName + ' needs coverage';
+  } else if(ci.state === 'pending'){
+    line1 = 'Coverage needs your decision';
+    line2 = when + ' · Asked by ' + ci.requesterName + (ci.acceptedByName ? ' · Accepted by ' + ci.acceptedByName : ' · No taker yet');
+    chipWarn = true;
+  } else if(ci.state === 'accepted'){
+    line1 = ci.acceptedByName + ' accepted your coverage';
+  } else if(ci.state === 'approved'){
+    line1 = 'Coverage approved';
+    if(ci.acceptedByName) line2 = when + ' · Covered by ' + ci.acceptedByName;
+  } else if(ci.state === 'denied'){
+    line1 = 'Coverage denied';
+    chipWarn = true;
+  }
+  return {
+    id: ci.id, customerId: ci.customerId, customer: cust, kind: 'coverage',
+    covState: ci.state, gotoCoverage: true, time: ci.time,
+    line1: line1, line2: line2, chip: 'Coverage', chipWarn: chipWarn
+  };
+}
+
 function refreshNotifications(){
   if(!me) return Promise.resolve();
   var visible = customersCache.filter(function(c){ return c.active !== false && canUseDashboard(c); });
@@ -4126,7 +4298,7 @@ function refreshNotifications(){
   // visitLookbackDays).
   var start = new Date(); start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - visitLookbackDays([customersCache]));
-  var finish = function(visits, reminderData){
+  var finish = function(visits, reminderData, covData){
     var byCust = {};
     (visits || []).forEach(function(v){
       if(!v.finished_at) return; // completed = check-out finished (route view's rule)
@@ -4152,6 +4324,19 @@ function refreshNotifications(){
       var it = quoteReminderItem(q, c, quoteLeadFor(reminderData.prefs, q.id, reminderData.globalLead), byCust[q.customer_id] || [], now, reminderData.repeatDaily);
       if(it && !serviceKeys[it.customerId + '|' + it.occKey]) items.push(it);
     });
+    // Phase 23: coverage items ride the same feed + badge. The
+    // mode read mirrors covAccept (business.settings.coverage_auto).
+    if(covData){
+      var covSettings = (business && business.settings) || {};
+      coverageNotifItems({
+        requests: covData.requests, candidates: covData.candidates,
+        myIds: myMembershipIds(), role: me.role,
+        mode: covSettings.coverage_auto || 'manual',
+        autoTechs: covSettings.coverage_auto_techs || [],
+        customerNames: covData.customerNames, profileNames: covData.profileNames,
+        nowMs: now.getTime(), windowDays: 30
+      }).forEach(function(ci){ items.push(coverageFeedItem(ci)); });
+    }
     items.sort(function(a, b){ return b.time - a.time; });
     notifFeed = items;
     notifFeedBuilt = true;
@@ -4162,8 +4347,9 @@ function refreshNotifications(){
     sb.from('visits').select('customer_id, started_at, finished_at')
       .eq('business_id', me.business_id).gte('started_at', start.toISOString())
       .then(function(r){ return r.data || []; }, function(){ return []; }),
-    loadQuoteReminderData()
-  ]).then(function(res){ finish(res[0], res[1]); });
+    loadQuoteReminderData(),
+    loadCoverageNotifData()
+  ]).then(function(res){ finish(res[0], res[1], res[2]); });
 }
 function drawNotifFeed(){
   var el = $('notif-feed');
@@ -4177,6 +4363,9 @@ function drawNotifFeed(){
   Array.prototype.forEach.call(document.querySelectorAll('[data-notif]'), function(row){
     row.addEventListener('click', function(){
       var it = notifFeed[Number(row.getAttribute('data-notif'))];
+      // Phase 23: coverage items tap through to the Coverage tab,
+      // everything else keeps opening the customer.
+      if(it && it.gotoCoverage){ showTab('coverage'); return; }
       if(it && it.customer) openCustomerDetail(it.customer);
     });
   });
