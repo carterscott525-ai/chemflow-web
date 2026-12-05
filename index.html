@@ -25,6 +25,11 @@
   .chip{ display:inline-block; font-size:12px; padding:3px 8px; border-radius:999px; background:#e3f0f2; color:var(--teal-d); margin-top:6px; }
   .chip.done{ background:#e2f3e8; color:var(--green); }
   .chip.warn{ background:#fdeceb; color:var(--red); }
+  /* Phase 27: highlighted due-work banner (check-in top + customer
+     detail top). Strong tint + border + a text heading, so the
+     due jobs read as urgent without relying on color alone. */
+  .duebanner{ background:#fdf3e0; border:2px solid var(--amber); border-radius:12px; padding:10px 12px; margin:10px 0; }
+  .duebanner .duebanner-head{ font-weight:700; font-size:13px; letter-spacing:.4px; color:var(--amber); margin-bottom:2px; }
   label{ display:block; font-size:13px; color:var(--mut); margin:10px 0 4px; }
   input, select, textarea{ width:100%; font-size:16px; padding:11px; border:1px solid var(--line); border-radius:10px; background:#fff; color:var(--ink); }
   textarea{ min-height:64px; }
@@ -234,6 +239,7 @@
       <div class="card">
         <div class="muted" id="ci-address"></div>
         <div class="muted" id="ci-status"></div>
+        <div id="ci-duejobs"></div>
         <div class="rowbtns">
           <a class="btnlink" id="ci-nav" href="#" target="_blank" rel="noopener">Navigate</a>
           <a class="btnlink hidden" id="ci-call" href="#">Call</a>

@@ -945,6 +945,17 @@ function dueItemsHtml(items){
   if(items.length > 3) html += '<div><span class="chip">+' + (items.length - 3) + ' more due</span></div>';
   return html;
 }
+// Phase 27 (pure): the SAME due list in highlighted-banner form —
+// a strong-tinted block with a text heading ("ALSO DUE AT THIS
+// POOL"), so due work at the top of the check-in / customer
+// detail can't be missed and never relies on color alone. Used
+// by BOTH the check-in view (renderCiDueItems) and the customer
+// detail (renderDetailDueItems) so the two places look identical.
+// Display only: no buttons, no actions inside.
+function dueBannerHtml(items){
+  if(!items || !items.length) return '';
+  return '<div class="duebanner"><div class="duebanner-head">ALSO DUE AT THIS POOL</div>' + dueItemsHtml(items) + '</div>';
+}
 function renderRoute(){
   var day = todayName();
   $('route-title').textContent = 'Routes · ' + day;
@@ -1080,20 +1091,19 @@ function drawRoute(payload, note){
       name: c.name || ''
     };
   });
-  // Phase 24 (Carter): green stops (serviced / on-track) drop OFF
-  // today's-stops — the route list is an action surface, like the
-  // map. (The DIRECTORY keeps every pool, serviced ones at the
-  // bottom in completion order; only this list and the pins hide
-  // green.) A stop reappears here on its own when its recomputed
-  // display status leaves green.
-  var visibleRouteRows = sortServiceRows(routeRows).filter(function(row){
-    // A stop with a visit still OPEN (checked in, not out) always
-    // stays — its Check Out / Add details buttons live on the card.
-    return !!row.openInfo || (row.st.key !== 'done' && row.st.key !== 'ontrack');
-  });
-  if(payload.customers.length && !visibleRouteRows.length){
-    html += '<div class="card"><p class="muted">All stops serviced today — nothing left on this route.</p></div>';
-  }
+  // Phase 24 hid green stops from this list; Phase 27 (Carter)
+  // reverses that for the LIST only: completed (green) stops stay
+  // ON the route list, sunk to the BOTTOM by the tier sort
+  // (sortServiceRows: serviced tier last, completedAt ascending —
+  // first completed first, most recent last), exactly like the
+  // directory. Map pins still hide green (Phase 24, unchanged).
+  // A stop with a visit still OPEN (checked in, not out) is never
+  // in the completed tier (its row carries done=false, tier 1), so
+  // it stays actionable in place. The "all stops serviced" line
+  // below therefore only shows when the day genuinely has no
+  // stops at all — when every stop is completed, the green stops
+  // themselves are the list.
+  var visibleRouteRows = sortServiceRows(routeRows);
   visibleRouteRows.forEach(function(row){
     var c = row.c;
     var openInfo = row.openInfo;
@@ -1433,6 +1443,7 @@ function openCheckin(customer, routePayload){
   $('tab-customer').classList.add('hidden');
   $('tab-checkin').classList.remove('hidden');
   $('ci-name').textContent = customer.name;
+  renderCiDueItems(customer); // Phase 27: highlighted due-work banner at the top of this view
   $('ci-address').textContent = customer.address || '';
   $('ci-nav').href = 'https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(customer.address || customer.name);
   if(customer.phone){
@@ -3415,8 +3426,43 @@ function renderDetailDueItems(c){
   ]).then(function(res){
     if(!detailCustomer || detailCustomer.id !== c.id) return;
     var target = $('cd-duejobs');
-    if(target) target.innerHTML = dueItemsHtml(dueItemsForCustomer(res[0], res[1], c.id, dateKey(), viewer));
-  });
+    // Phase 27: the highlighted banner form (dueBannerHtml) — the
+    // exact treatment the check-in view uses (renderCiDueItems).
+    if(target) target.innerHTML = dueBannerHtml(dueItemsForCustomer(res[0], res[1], c.id, dateKey(), viewer));
+  }).catch(function(){ /* display-only: a failed load leaves no banner */ });
+}
+// Phase 27: the highlighted due-work banner at the TOP of the
+// check-in view, above the chemistry fields — so a due job can't
+// be missed when the tech comes to service the pool. Data: the
+// route render's maps (dueJobsMap/dueEquipMap) when this customer
+// is in them (opened from a route stop); otherwise a small
+// targeted jobs+equipment query for this customer (opened from
+// the directory / customer detail), mirroring
+// renderDetailDueItems' queries and tech scoping. Display-only
+// and failure-proof: any error leaves the banner empty and the
+// visit view opens normally.
+function renderCiDueItems(customer){
+  var el = $('ci-duejobs');
+  if(!el) return;
+  el.innerHTML = '';
+  if(!customer || !me) return;
+  var viewer = me.role === 'tech' ? me.id : (customer.technician_id || null);
+  var paint = function(jobs, equip){
+    if(!ci || ci.customer !== customer) return;
+    var target = $('ci-duejobs');
+    if(target) target.innerHTML = dueBannerHtml(dueItemsForCustomer(jobs, equip, customer.id, dateKey(), viewer));
+  };
+  var mapJobs = dueJobsMap[customer.id], mapEquip = dueEquipMap[customer.id];
+  if(mapJobs || mapEquip){ paint(mapJobs || [], mapEquip || []); return; }
+  Promise.all([
+    sb.from('jobs').select('id, customer_id, title, status, scheduled_date, technician_id, created_at')
+      .eq('business_id', me.business_id).eq('customer_id', customer.id).in('status', OPEN_JOB_STATUSES)
+      .not('scheduled_date', 'is', null).lte('scheduled_date', dateKey())
+      .then(function(r){ return (r && !r.error && r.data) || []; }, function(){ return []; }),
+    sb.from('equipment').select('id, customer_id, name, kind, last_serviced_on, installed_on, service_interval_days')
+      .eq('customer_id', customer.id)
+      .then(function(r){ return (r && !r.error && r.data) || []; }, function(){ return []; })
+  ]).then(function(res){ paint(res[0], res[1]); }).catch(function(){ /* no banner on failure */ });
 }
 function renderDetailBodies(){
   if(!detailCustomer) return;
@@ -4166,6 +4212,11 @@ function drawProbeAlerts(){
 //       the same unseen-count badge as everything else instead of
 //       sitting silently in the Coverage tab. Tapping one opens
 //       the Coverage tab.
+//   (d) Jobs (Phase 27) — jobNotifItems below turns the signed-in
+//       tech's own open, dated, due-or-overdue assigned jobs into
+//       feed items with the same badge; tapping one opens the
+//       customer, where the due-job banner sits at the top.
+//       Owners get no per-job items (Office/Reports oversight).
 //   (b) Service due / overdue — computed here from customers +
 //       visits. A pool's due date D is the most recent date
 //       ≤ today whose weekday is the customer's service_day
@@ -4710,6 +4761,69 @@ function coverageFeedItem(ci){
   };
 }
 
+/* ---------------- Phase 27: jobs in the tech's Notifications ----
+   Due jobs assigned to ME ride the same feed + badge as coverage
+   (Phase 23 pattern): one item per open job whose scheduled_date
+   is today or past, id 'job:<id>:due:<scheduled_date>' — stable,
+   so it badges once per job; a reschedule to a new date is a new
+   item on purpose. Owners get NO per-job items (their oversight
+   lives in Office/Reports; per-job items would flood the feed) —
+   loadJobNotifData returns null for them. */
+// Pure (exercised in Node): my open, dated, due-or-overdue jobs.
+function jobNotifItems(opts){
+  opts = opts || {};
+  var my = {};
+  (opts.myIds || []).forEach(function(id){ if(id) my[id] = true; });
+  var todayKey = opts.todayKey || '';
+  var today = parseDateOnly(todayKey);
+  var items = [];
+  (opts.jobs || []).forEach(function(j){
+    if(!j || !j.id) return;
+    if(OPEN_JOB_STATUSES.indexOf(j.status) < 0) return;
+    if(!j.technician_id || !my[j.technician_id]) return;
+    if(!j.scheduled_date || j.scheduled_date > todayKey) return;
+    var d = parseDateOnly(j.scheduled_date);
+    var overdueDays = (today && d) ? Math.round((today.getTime() - d.getTime()) / 86400000) : 0;
+    items.push({
+      id: 'job:' + j.id + ':due:' + j.scheduled_date,
+      jobId: j.id, customerId: j.customer_id,
+      customerName: (opts.customerNames && opts.customerNames[j.customer_id]) || 'A customer',
+      title: j.title || 'Job', scheduledDate: j.scheduled_date,
+      overdueDays: overdueDays, time: d ? d.getTime() : 0
+    });
+  });
+  return items;
+}
+// ONE query for the feed (my open jobs, dated, due <= today) —
+// never per-item, and any failure degrades to no job items so
+// the rest of the feed still builds (coverage precedent).
+function loadJobNotifData(){
+  if(!me || me.role === 'owner') return Promise.resolve(null);
+  var ids = myMembershipIds();
+  if(!ids.length) return Promise.resolve(null);
+  return sb.from('jobs').select('id, customer_id, title, status, scheduled_date, technician_id')
+    .eq('business_id', me.business_id).in('status', OPEN_JOB_STATUSES)
+    .in('technician_id', ids)
+    .not('scheduled_date', 'is', null).lte('scheduled_date', dateKey())
+    .then(function(r){ return (r && !r.error && r.data) || []; }, function(){ return null; })
+    .catch(function(){ return null; });
+}
+// Feed-item text for one job item (display only; the pure
+// generator above decides presence and ids). Tapping the row
+// opens the customer (the standard feed path), where the Phase 27
+// banner highlights the job at the top of the detail/check-in.
+function jobFeedItem(ji){
+  var cust = customersCache.filter(function(x){ return x.id === ji.customerId; })[0]
+    || { id: ji.customerId, name: ji.customerName };
+  return {
+    id: ji.id, customerId: ji.customerId, customer: cust, kind: 'job',
+    time: ji.time,
+    line1: 'Job due — ' + ji.title,
+    line2: fmtServiceDate(ji.scheduledDate) + ' · ' + dueJobWhenText(ji.overdueDays),
+    chip: 'Job', chipWarn: ji.overdueDays > 0
+  };
+}
+
 function refreshNotifications(){
   if(!me) return Promise.resolve();
   var visible = customersCache.filter(function(c){ return c.active !== false && canUseDashboard(c); });
@@ -4735,7 +4849,7 @@ function refreshNotifications(){
   // visitLookbackDays).
   var start = new Date(); start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - visitLookbackDays([customersCache]));
-  var finish = function(visits, reminderData, covData){
+  var finish = function(visits, reminderData, covData, jobData){
     var byCust = {};
     (visits || []).forEach(function(v){
       if(!v.finished_at) return; // completed = check-out finished (route view's rule)
@@ -4774,6 +4888,16 @@ function refreshNotifications(){
         nowMs: now.getTime(), windowDays: 30
       }).forEach(function(ci){ items.push(coverageFeedItem(ci)); });
     }
+    // Phase 27: due jobs assigned to me join the same feed +
+    // badge (techs only — loadJobNotifData is null for owners).
+    if(jobData){
+      var jobCustNames = {};
+      customersCache.forEach(function(c){ jobCustNames[c.id] = c.name; });
+      jobNotifItems({
+        jobs: jobData, myIds: myMembershipIds(),
+        customerNames: jobCustNames, todayKey: dateKey()
+      }).forEach(function(ji){ items.push(jobFeedItem(ji)); });
+    }
     items.sort(function(a, b){ return b.time - a.time; });
     notifFeed = items;
     notifFeedBuilt = true;
@@ -4785,8 +4909,9 @@ function refreshNotifications(){
       .eq('business_id', me.business_id).gte('started_at', start.toISOString())
       .then(function(r){ return r.data || []; }, function(){ return []; }),
     loadQuoteReminderData(),
-    loadCoverageNotifData()
-  ]).then(function(res){ finish(res[0], res[1], res[2]); });
+    loadCoverageNotifData(),
+    loadJobNotifData()
+  ]).then(function(res){ finish(res[0], res[1], res[2], res[3]); });
 }
 function drawNotifFeed(){
   var el = $('notif-feed');
