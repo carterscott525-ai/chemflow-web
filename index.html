@@ -18,7 +18,7 @@
   header .brand{ font-weight:700; font-size:19px; letter-spacing:.2px; }
   header .sub{ font-size:12px; opacity:.85; }
   header button{ background:transparent; border:1px solid rgba(255,255,255,.6); color:#fff; border-radius:8px; padding:6px 10px; font-size:13px; }
-  main{ padding:14px 14px 92px; max-width:720px; margin:0 auto; }
+  main{ padding:14px 14px calc(104px + env(safe-area-inset-bottom, 0px)); max-width:720px; margin:0 auto; }
   .card{ background:var(--card); border:1px solid var(--line); border-radius:14px; padding:14px; margin-bottom:12px; }
   .card h3{ margin:0 0 4px; font-size:17px; }
   .muted{ color:var(--mut); font-size:13px; }
@@ -34,7 +34,7 @@
   button.primary:active{ background:var(--teal-d); }
   button.ghost{ background:#fff; border:1px solid var(--teal); color:var(--teal); border-radius:10px; padding:10px 12px; font-size:14px; font-weight:600; }
   button.small{ padding:7px 10px; font-size:13px; }
-  nav.tabs{ position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid var(--line); display:flex; z-index:20; }
+  nav.tabs{ position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid var(--line); display:flex; z-index:20; padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); }
   nav.tabs button{ flex:1; background:none; border:none; padding:12px 4px 14px; font-size:13px; color:var(--mut); font-weight:600; }
   nav.tabs button.active{ color:var(--teal); }
   .tabbadge{ display:inline-block; min-width:18px; padding:1px 5px; margin-left:4px; border-radius:9px; background:var(--red); color:#fff; font-size:11px; font-weight:700; line-height:1.5; vertical-align:2px; }
@@ -547,6 +547,24 @@
       <div class="card" id="reminders-card">
         <h3>My service reminders</h3>
         <p class="muted">For each recurring service assigned to you, choose how early its reminder appears in your Notifications. The default is 1 day before.</p>
+        <div id="reminders-global">
+          <label for="rem-global-lead">Remind me about my upcoming stops</label>
+          <label for="rem-global-lead">How early</label>
+          <select id="rem-global-lead">
+            <option value="-1">Off</option>
+            <option value="0">On the day</option>
+            <option value="1" selected>1 day before</option>
+            <option value="2">2 days before</option>
+            <option value="3">3 days before</option>
+            <option value="7">1 week before</option>
+          </select>
+          <label for="rem-global-repeat">How often</label>
+          <select id="rem-global-repeat">
+            <option value="once" selected>Once</option>
+            <option value="daily">Every day until it's serviced</option>
+          </select>
+          <p class="muted">Applies to all your upcoming service stops. You can still fine-tune individual quotes below.</p>
+        </div>
         <div id="reminders-list"></div>
         <div class="err" id="reminders-err"></div>
         <div class="ok" id="reminders-ok"></div>

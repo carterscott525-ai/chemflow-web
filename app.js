@@ -3910,32 +3910,78 @@ function serviceItemFor(c, completedKeys, now){
    by (quote_id, profile_id = the assigned membership); lead_days
    -1 means Off, and NO row means the default: 1 day before. */
 function myMembershipIds(){ return memberships.map(function(m){ return m.id; }); }
-// The caller's effective lead for a quote: the saved pref, or
-// the 1-day default when no pref row exists. Pure.
-function quoteLeadFor(prefs, quoteId){
-  return (prefs && Object.prototype.hasOwnProperty.call(prefs, quoteId)) ? prefs[quoteId] : 1;
+// The caller's effective lead for a quote: the saved per-quote
+// pref when one exists (Phase 18 fine-tuning wins), else the
+// caller's Phase 22 global lead, else the 1-day default. Pure.
+function quoteLeadFor(prefs, quoteId, globalLead){
+  if(prefs && Object.prototype.hasOwnProperty.call(prefs, quoteId)) return prefs[quoteId];
+  return (globalLead == null) ? 1 : globalLead;
+}
+/* ---------------- Phase 22: simple global reminder prefs ----
+   One row per membership in reminder_prefs (Settings → "My
+   service reminders", top block): how EARLY to be reminded about
+   upcoming stops (lead_days, -1 = Off) and HOW OFTEN (repeat_daily:
+   once on the lead day, or every day until serviced). Applies to
+   techs and the employer alike — it is each person's own pref,
+   scoped by RLS to their own membership. No row = defaults
+   (1 day before, Once). A missing table (phase22.sql not applied
+   yet) degrades silently to those defaults. */
+var REMINDER_GLOBAL_DEFAULTS = { lead_days: 1, repeat_daily: false };
+var reminderGlobalLoaded = { lead_days: 1, repeat_daily: false };
+// Pure: should a reminder for one occurrence be in the feed, and
+// under what id? Once mode fires only ON the exact lead day and
+// keeps a stable per-occurrence id (seen once, stays seen);
+// every-day mode is present from the lead day through the service
+// day and its id carries today's key, so it re-badges each
+// morning until the stop is serviced.
+function reminderItemFor(opts){
+  opts = opts || {};
+  var lead = (opts.leadDays == null) ? 1 : opts.leadDays;
+  if(lead < 0) return null;
+  if(opts.serviced) return null;
+  var d = opts.daysUntil;
+  if(d == null || d < 0 || d > lead) return null;
+  var rel = d === 0 ? 'today' : d === 1 ? 'tomorrow' : 'in ' + d + ' days';
+  if(!opts.repeatDaily){
+    if(d !== lead) return null;
+    return { id: 'reminder|' + opts.occurrenceKey, occurrenceKey: opts.occurrenceKey, daysUntil: d, repeatDaily: false, rel: rel };
+  }
+  return { id: 'reminder|' + opts.occurrenceKey + '|' + opts.todayKey, occurrenceKey: opts.occurrenceKey, daysUntil: d, repeatDaily: true, rel: rel };
+}
+// The signed-in (active) membership's global pref row, or the
+// defaults. Never rejects: a missing table / load error falls
+// back silently so the feed and Settings never break pre-SQL.
+function loadReminderPrefs(){
+  if(!me) return Promise.resolve({ lead_days: REMINDER_GLOBAL_DEFAULTS.lead_days, repeat_daily: REMINDER_GLOBAL_DEFAULTS.repeat_daily });
+  var dflt = function(){ return { lead_days: REMINDER_GLOBAL_DEFAULTS.lead_days, repeat_daily: REMINDER_GLOBAL_DEFAULTS.repeat_daily }; };
+  return sb.from('reminder_prefs').select('*').eq('membership_id', me.id).then(function(r){
+    if(r.error || !r.data || !r.data.length) return dflt();
+    return { lead_days: r.data[0].lead_days, repeat_daily: !!r.data[0].repeat_daily };
+  }, dflt);
 }
 // The upsert payload for a pref change. Pure.
 function quotePrefRow(quoteId, profileId, leadDays){
   return { quote_id: quoteId, profile_id: profileId, lead_days: leadDays, updated_at: new Date().toISOString() };
 }
-var quoteReminderCache = { quotes: [], prefs: {} };
+var quoteReminderCache = { quotes: [], prefs: {}, globalLead: 1, repeatDaily: false };
 // The caller's approved quotes (assigned to any of their
 // memberships, in this business) plus their pref rows. A missing
 // prefs table (the Phase 18 migration not applied yet) degrades
 // to all-defaults instead of breaking the feed.
 function loadQuoteReminderData(){
-  if(!me || !memberships.length) return Promise.resolve({ quotes: [], prefs: {} });
+  if(!me || !memberships.length) return Promise.resolve({ quotes: [], prefs: {}, globalLead: 1, repeatDaily: false });
   var ids = myMembershipIds();
   return Promise.all([
     sb.from('quotes').select('*').eq('business_id', me.business_id).eq('status', 'approved').in('technician_id', ids)
       .then(function(r){ return r.data || []; }, function(){ return []; }),
     sb.from('quote_notify_prefs').select('*').in('profile_id', ids)
-      .then(function(r){ return r.data || []; }, function(){ return []; })
+      .then(function(r){ return r.data || []; }, function(){ return []; }),
+    loadReminderPrefs()
   ]).then(function(res){
     var prefs = {};
     res[1].forEach(function(p){ prefs[p.quote_id] = p.lead_days; });
-    quoteReminderCache = { quotes: res[0], prefs: prefs };
+    quoteReminderCache = { quotes: res[0], prefs: prefs, globalLead: res[2].lead_days, repeatDaily: res[2].repeat_daily };
+    reminderGlobalLoaded = { lead_days: res[2].lead_days, repeat_daily: res[2].repeat_daily };
     return quoteReminderCache;
   });
 }
@@ -3945,24 +3991,31 @@ function loadQuoteReminderData(){
 // not already covered by a completed visit ([O, O+6] window —
 // the serviceItemFor rule). completedKeys are the customer's
 // completed-visit local date keys.
-function quoteReminderItem(q, c, lead, completedKeys, now){
+function quoteReminderItem(q, c, lead, completedKeys, now, repeatDaily){
   if(lead == null) lead = 1;
   if(lead < 0) return null;
   if(!q || !c || c.service_quote_id !== q.id) return null;
   var occ = serviceDueInfo(c, now).nextDue;
   if(!occ) return null;
   var daysUntil = Math.round((dayStartOf(occ) - dayStartOf(now || new Date())) / 86400000);
-  if(daysUntil < 0 || daysUntil > lead) return null;
   var occKey = dateKeyOf(occ);
   var endKey = dateKeyOf(addDaysTo(occ, 6));
   var covered = (completedKeys || []).some(function(k){ return k >= occKey && k <= endKey; });
-  if(covered) return null;
-  var rel = daysUntil === 0 ? 'today' : daysUntil === 1 ? 'tomorrow' : 'in ' + daysUntil + ' days';
+  // Phase 22: the pure gate decides presence + id. Once mode
+  // fires only on the exact lead day (stable id); every-day mode
+  // (the caller's global repeat choice) is present from the lead
+  // day through the service day with a per-day id (re-badges).
+  var gate = reminderItemFor({
+    daysUntil: daysUntil, leadDays: lead, repeatDaily: !!repeatDaily,
+    occurrenceKey: 'quote-notify|' + q.id + '|' + occKey,
+    todayKey: dateKeyOf(now || new Date()), serviced: covered
+  });
+  if(!gate) return null;
   return {
-    id: 'quote-notify|' + q.id + '|' + occKey,
+    id: gate.id,
     customerId: c.id, customer: c, kind: 'upcoming', time: occ.getTime(), occKey: occKey,
     line1: 'Upcoming service',
-    line2: 'Due ' + fmtServiceDate(occKey) + ' (' + rel + ')',
+    line2: 'Due ' + fmtServiceDate(occKey) + ' (' + gate.rel + ')',
     chip: 'Upcoming', chipWarn: false
   };
 }
@@ -3970,11 +4023,51 @@ function planSummaryOf(c){
   return (c.service_day ? c.service_day + 's' : 'No set day') + ' · ' + freqLabel(c.service_frequency);
 }
 var REMINDER_LEAD_OPTIONS = [[-1, 'Off'], [0, 'Same day'], [1, '1 day before'], [2, '2 days before'], [3, '3 days before'], [7, '1 week before']];
+// Phase 22: the global block at the top of the reminders card.
+// Selects are set from the loaded pref; saving is instant (on
+// change, no Save button — Apple-Reminders style). On error the
+// selects revert to the last loaded values.
+function renderReminderGlobal(data){
+  var leadSel = $('rem-global-lead'), repSel = $('rem-global-repeat');
+  if(!leadSel || !repSel) return;
+  var g = (data && data.globalLead != null) ? { lead_days: data.globalLead, repeat_daily: !!data.repeatDaily }
+    : { lead_days: reminderGlobalLoaded.lead_days, repeat_daily: reminderGlobalLoaded.repeat_daily };
+  reminderGlobalLoaded = { lead_days: g.lead_days, repeat_daily: g.repeat_daily };
+  leadSel.value = String(g.lead_days);
+  repSel.value = g.repeat_daily ? 'daily' : 'once';
+  leadSel.onchange = saveReminderGlobal;
+  repSel.onchange = saveReminderGlobal;
+}
+function revertReminderGlobal(){
+  var leadSel = $('rem-global-lead'), repSel = $('rem-global-repeat');
+  if(leadSel) leadSel.value = String(reminderGlobalLoaded.lead_days);
+  if(repSel) repSel.value = reminderGlobalLoaded.repeat_daily ? 'daily' : 'once';
+}
+function saveReminderGlobal(){
+  if(!me) return;
+  var leadSel = $('rem-global-lead'), repSel = $('rem-global-repeat');
+  if(!leadSel || !repSel) return;
+  var lead = Number(leadSel.value);
+  var repeat = repSel.value === 'daily';
+  var row = { membership_id: me.id, lead_days: lead, repeat_daily: repeat, updated_at: new Date().toISOString() };
+  sb.from('reminder_prefs').upsert(row, { onConflict: 'membership_id' }).then(function(r){
+    if(r.error){ showErr('reminders-err', r.error.message); revertReminderGlobal(); return; }
+    reminderGlobalLoaded = { lead_days: lead, repeat_daily: repeat };
+    quoteReminderCache.globalLead = lead;
+    quoteReminderCache.repeatDaily = repeat;
+    showOk('reminders-ok', 'Saved.');
+    refreshNotifications();
+  }, function(){
+    showErr('reminders-err', 'Could not save your reminder settings. Check your connection and try again.');
+    revertReminderGlobal();
+  });
+}
 function renderQuoteReminders(){
   var listEl = $('reminders-list');
   if(!listEl || !me) return;
   showErr('reminders-err', '');
   loadCustomersCache().then(loadQuoteReminderData).then(function(data){
+    renderReminderGlobal(data);
     var rows = [];
     data.quotes.forEach(function(q){
       var c = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
@@ -3985,7 +4078,7 @@ function renderQuoteReminders(){
       return;
     }
     listEl.innerHTML = rows.map(function(rw){
-      var lead = quoteLeadFor(data.prefs, rw.q.id);
+      var lead = quoteLeadFor(data.prefs, rw.q.id, data.globalLead);
       var info = serviceDueInfo(rw.c, new Date());
       var nextTxt = info.nextDue ? 'Next: ' + fmtServiceDate(dateKeyOf(info.nextDue)) : 'No upcoming service in its dates';
       var opts = REMINDER_LEAD_OPTIONS.map(function(o){
@@ -4056,7 +4149,7 @@ function refreshNotifications(){
     });
     ((reminderData && reminderData.quotes) || []).forEach(function(q){
       var c = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
-      var it = quoteReminderItem(q, c, quoteLeadFor(reminderData.prefs, q.id), byCust[q.customer_id] || [], now);
+      var it = quoteReminderItem(q, c, quoteLeadFor(reminderData.prefs, q.id, reminderData.globalLead), byCust[q.customer_id] || [], now, reminderData.repeatDaily);
       if(it && !serviceKeys[it.customerId + '|' + it.occKey]) items.push(it);
     });
     items.sort(function(a, b){ return b.time - a.time; });
