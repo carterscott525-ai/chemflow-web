@@ -390,6 +390,16 @@
           <button class="primary" id="btn-job-save">Save job</button>
           <div class="rowbtns"><button class="ghost hidden" id="btn-job-cancel">Cancel edit</button></div>
         </div>
+        <div class="card" id="jobs-filter-card">
+          <label>Search jobs</label>
+          <input id="jobs-search" type="search" placeholder="Search title, details, customer, or status…">
+          <div id="jobs-tech-filter-wrap">
+            <label>Technician</label><select id="jobs-tech-filter">
+              <option value="">All technicians</option>
+              <option value="none">Unassigned</option>
+            </select>
+          </div>
+        </div>
         <div id="jobs-list"></div>
       </div>
 

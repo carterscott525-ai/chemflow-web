@@ -2990,23 +2990,115 @@ function completeJob(id){
     }
   });
 }
+/* Phase 26: the Office Jobs list is the TECH's work list too.
+   A tech sees ALL of their own assigned jobs — every status,
+   every date (past due, today, future, dateless) — and nothing
+   assigned to anyone else; the owner still sees every job in
+   the business. This is display scoping over the already-fetched
+   list only: RLS is unchanged and this is not a security
+   boundary. The list is also searchable (Phase 18 quotes
+   pattern): the full fetch is cached (jobsListCache) and the
+   search box + the owner's technician filter re-render it
+   client-side with no refetch per keystroke. A tech's search
+   runs over their scoped list only, so it can never surface
+   another tech's job. */
+var jobsListCache = [];
+var jobsInvoiceJobIds = {};
+// The viewer's membership ids IN this business (jobs'
+// technician_id points at a membership/profile id). Normally
+// exactly one — the active membership.
+function myJobMembershipIds(){
+  var ids = memberships.filter(function(m){ return m.business_id === (me && me.business_id); }).map(function(m){ return m.id; });
+  return ids.length ? ids : (me ? [me.id] : []);
+}
+// Pure (harness-exercised): owner → every job; anyone else →
+// only jobs assigned to one of the viewer's membership ids,
+// across all dates and statuses.
+function scopeJobsForViewer(jobs, viewer){
+  if(!viewer || viewer.role === 'owner') return jobs.slice();
+  var ids = viewer.ids || [];
+  return jobs.filter(function(j){ return ids.indexOf(j.technician_id) >= 0; });
+}
+// Pure (harness-exercised): search haystack for one job —
+// title, details, service type, customer name, and status
+// (raw and spaced, so "in progress" matches in_progress).
+function jobSearchHay(j){
+  return ((j.title || '') + '\n' + (j.details || '') + '\n' + (j.service_type || '') + '\n' +
+    custName(j.customer_id) + '\n' + (j.status || '') + '\n' + String(j.status || '').replace('_', ' ')).toLowerCase();
+}
+function jobMatchesSearch(j, query){
+  return !query || jobSearchHay(j).indexOf(query) >= 0;
+}
+// Pure (harness-exercised): f = { query, techId ('' = all,
+// 'none' = unassigned) }. The query is normalized here
+// (trimmed + lowercased) so callers can't get it wrong.
+function filterJobs(jobs, f){
+  var q = String((f && f.query) || '').trim().toLowerCase();
+  return jobs.filter(function(j){
+    if(f.techId === 'none'){ if(j.technician_id) return false; }
+    else if(f.techId && j.technician_id !== f.techId) return false;
+    return jobMatchesSearch(j, q);
+  });
+}
+function currentJobFilters(){
+  return {
+    query: ($('jobs-search').value || '').trim().toLowerCase(),
+    // The technician filter is owner-only UI; a tech's list is
+    // already scoped to their own jobs.
+    techId: (me && me.role === 'owner') ? $('jobs-tech-filter').value : ''
+  };
+}
+// Mirror of buildQuoteTechFilter: options from the jobs
+// actually present; the selection survives the rebuild.
+function buildJobTechFilter(){
+  var sel = $('jobs-tech-filter');
+  var cur = sel.value;
+  var seen = {}, opts = '<option value="">All technicians</option><option value="none">Unassigned</option>';
+  jobsListCache.forEach(function(j){
+    if(j.technician_id && !seen[j.technician_id]){
+      seen[j.technician_id] = true;
+      opts += '<option value="' + j.technician_id + '">' + esc(techNameOf(j.technician_id)) + '</option>';
+    }
+  });
+  sel.innerHTML = opts;
+  var has = Array.prototype.some.call(sel.options, function(o){ return o.value === cur; });
+  sel.value = has ? cur : '';
+}
+function drawJobsList(){
+  $('jobs-tech-filter-wrap').classList.toggle('hidden', !(me && me.role === 'owner'));
+  var listEl = $('jobs-list');
+  var scoped = scopeJobsForViewer(jobsListCache, { role: me.role, ids: myJobMembershipIds() });
+  if(!scoped.length){ listEl.innerHTML = '<div class="card"><p class="muted">' + esc(officeEmptyText('jobs', me.role)) + '</p></div>'; return; }
+  var f = currentJobFilters();
+  var list = filterJobs(scoped, f);
+  if(!list.length){
+    var rawQ = ($('jobs-search').value || '').trim();
+    var msg = rawQ ? "No jobs match '" + rawQ + "'" : 'No jobs match';
+    if(me.role === 'owner' && f.techId) msg += ' for ' + (f.techId === 'none' ? 'Unassigned' : techNameOf(f.techId));
+    listEl.innerHTML = '<div class="card"><p class="muted">' + esc(msg + '.') + '</p></div>';
+    return;
+  }
+  var rank = { in_progress: 0, scheduled: 1, completed: 2, cancelled: 3 };
+  list.sort(function(a, b){ return ((rank[a.status] != null ? rank[a.status] : 4) - (rank[b.status] != null ? rank[b.status] : 4)) || String(a.scheduled_date || '9999').localeCompare(String(b.scheduled_date || '9999')); });
+  listEl.innerHTML = list.map(function(j){ return jobCard(j, jobsInvoiceJobIds); }).join('');
+  wireJobButtons(listEl, list, jobsInvoiceJobIds, renderJobs);
+}
 function renderJobs(){
   Promise.all([
     sb.from('jobs').select('*').eq('business_id', me.business_id).order('created_at', { ascending: false }),
     sb.from('invoices').select('job_id').eq('business_id', me.business_id).not('job_id', 'is', null)
   ]).then(function(res){
     var r = res[0];
-    var list = r.data || [];
-    var invoiceJobIds = {};
-    ((res[1] && res[1].data) || []).forEach(function(i){ invoiceJobIds[i.job_id] = true; });
     if(r.error){ $('jobs-list').innerHTML = '<div class="card"><p class="muted">Could not load jobs (offline?).</p></div>'; return; }
-    if(!list.length){ $('jobs-list').innerHTML = '<div class="card"><p class="muted">' + esc(officeEmptyText('jobs', me.role)) + '</p></div>'; return; }
-    var rank = { in_progress: 0, scheduled: 1, completed: 2, cancelled: 3 };
-    list.sort(function(a, b){ return (rank[a.status] - rank[b.status]) || String(a.scheduled_date || '9999').localeCompare(String(b.scheduled_date || '9999')); });
-    $('jobs-list').innerHTML = list.map(function(j){ return jobCard(j, invoiceJobIds); }).join('');
-    wireJobButtons($('jobs-list'), list, invoiceJobIds, renderJobs);
+    jobsListCache = r.data || [];
+    jobsInvoiceJobIds = {};
+    ((res[1] && res[1].data) || []).forEach(function(i){ jobsInvoiceJobIds[i.job_id] = true; });
+    buildJobTechFilter();
+    drawJobsList();
   });
 }
+$('jobs-search').addEventListener('input', drawJobsList);
+$('jobs-tech-filter').addEventListener('change', drawJobsList);
 $('btn-job-save').addEventListener('click', function(){
   showErr('jf-err','');
   var title = $('jf-title').value.trim();
