@@ -720,7 +720,7 @@ function showTab(name){
     Array.prototype.forEach.call(document.querySelectorAll('.owner-card'), function(el){
       el.classList.toggle('hidden', !isOwner);
     });
-    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTypes(); renderCoverageSettings(); }
+    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); }
     renderDevices();
     renderQuoteReminders();
   }
@@ -1005,6 +1005,19 @@ function finishRenderRoute(customers, bounds){
           .in('customer_id', ids)
         .then(function(v){ return v.data || []; })
       : Promise.resolve([]);
+    // Phase 32: the viewed tech's saved manual route order for
+    // today's weekday (route_orders). Any failure — offline, table
+    // not there yet — resolves to null and the route renders
+    // exactly as before (Phase 30 optimizer / tier order).
+    var orderP = routeTechId
+      ? sb.from('route_orders').select('ordered_customer_ids')
+          .eq('business_id', me.business_id).eq('membership_id', routeTechId)
+          .eq('weekday', new Date().getDay()).maybeSingle()
+        .then(function(r){
+          return (r && !r.error && r.data && Array.isArray(r.data.ordered_customer_ids))
+            ? r.data.ordered_customer_ids : null;
+        }, function(){ return null; })
+      : Promise.resolve(null);
     var keysP = loadCompletedVisitKeys(customers); // Phase 14: feeds customerStatus for rows + pins
     // Phase 25: ONE extra query for the whole render — every open,
     // dated job in the business that is due today or overdue.
@@ -1020,7 +1033,7 @@ function finishRenderRoute(customers, bounds){
     var equipP = sb.from('equipment').select('id, customer_id, name, kind, last_serviced_on, installed_on, service_interval_days')
         .eq('business_id', me.business_id)
       .then(function(r){ return (r && !r.error && r.data) || []; });
-    return Promise.all([visitedP, lastP, bodyP, keysP, jobsP, equipP]).then(function(res){
+    return Promise.all([visitedP, lastP, bodyP, keysP, jobsP, equipP, orderP]).then(function(res){
       dueJobsMap = {};
       (res[4] || []).forEach(function(j){ (dueJobsMap[j.customer_id] = dueJobsMap[j.customer_id] || []).push(j); });
       dueEquipMap = {};
@@ -1044,6 +1057,10 @@ function finishRenderRoute(customers, bounds){
       var lastByCust = {};
       res[1].forEach(function(v){ if(!lastByCust[v.customer_id]) lastByCust[v.customer_id] = v; });
       var payload = { customers: customers, visitedIds: visitedIds, visitedAt: visitedAt, openVisits: openVisits, lastByCust: lastByCust, completedKeys: res[3] || {}, profilesMap: profilesMap, templateSteps: template ? template.steps : DEFAULT_STEPS, savedAt: Date.now(), routeTechId: routeTechId };
+      // Phase 32: the saved manual order rides the payload (and
+      // the localStorage copy), so cache renders honor it too.
+      payload.manualOrderIds = res[6] || null;
+      routeOrderState = { membershipId: routeTechId, weekday: new Date().getDay(), ids: payload.manualOrderIds };
       try { localStorage.setItem('cf_route_' + dateKey(), JSON.stringify(payload)); } catch(e){}
       drawRoute(payload);
       renderRouteMap(payload);
@@ -1104,17 +1121,45 @@ function drawRoute(payload, note){
   // stops at all — when every stop is completed, the green stops
   // themselves are the list.
   var visibleRouteRows = sortServiceRows(routeRows);
-  // Phase 30: drive-order optimization INSIDE the unserviced
-  // working set (optimizeTodaysStops partitions the rows: the
-  // checked-in stop stays first, serviced stops stay at the bottom
-  // in completion order, untouched). When the optimized order does
-  // not beat the tier order's straight-line distance, the tier
-  // order stands and no line is shown.
-  var optRes = optimizeTodaysStops(visibleRouteRows);
-  visibleRouteRows = optRes.rows;
-  if(optRes.improved){
+  // Phase 32: a saved manual order for the viewed tech + today's
+  // weekday wins COMPLETELY — the Phase 30 optimizer does not run
+  // on top of it (Carter: "keep it that way"). With no saved
+  // order, Phase 30 works exactly as before.
+  var routeWeekday = new Date().getDay();
+  var manualIds = resolveManualOrderIds(payload, viewedTech, routeWeekday);
+  var manualRes = manualIds ? applyManualRouteOrder(visibleRouteRows, manualIds) : null;
+  var optRes = null;
+  if(manualRes){
+    visibleRouteRows = manualRes.rows;
+  } else {
+    // Phase 30: drive-order optimization INSIDE the unserviced
+    // working set (optimizeTodaysStops partitions the rows: the
+    // checked-in stop stays first, serviced stops stay at the
+    // bottom in completion order, untouched). When the optimized
+    // order does not beat the tier order's straight-line distance,
+    // the tier order stands and no line is shown.
+    optRes = optimizeTodaysStops(visibleRouteRows);
+    visibleRouteRows = optRes.rows;
+  }
+  if(manualRes){
+    var manMiles = routeWorkingMiles(visibleRouteRows);
+    var orderLabel = (me && viewedTech !== me.id)
+      ? esc(profName(viewedTech)) + '’s saved order'
+      : 'Your order';
+    html += '<div class="card"><p class="muted">' + orderLabel +
+      (manMiles != null ? ' · ~' + manMiles.toFixed(1) + ' mi total (straight-line estimate)' : '') + '</p>' +
+      (canEditRoute ? '<div class="rowbtns"><button class="ghost" data-route-reset="1">Reset to optimized</button></div>' : '') +
+      '</div>';
+  } else if(optRes && optRes.improved){
     html += '<div class="card"><p class="muted">Optimized order · ~' + optRes.miles.toFixed(1) + ' mi total (straight-line estimate)</p></div>';
   }
+  // Phase 32: remember what is on screen — the rearrange handlers
+  // (arrows + drag) start from THIS order, so a first manual move
+  // saves exactly what the tech sees.
+  var workIdsOnScreen = visibleRouteRows.filter(function(r){ return !r.done && !r.openInfo; })
+    .map(function(r){ return r.c.id; });
+  routeViewCtx = { membershipId: viewedTech, weekday: routeWeekday, workingIds: workIdsOnScreen, manualActive: !!manualRes };
+  lastRoutePayload = payload;
   visibleRouteRows.forEach(function(row){
     var c = row.c;
     var openInfo = row.openInfo;
@@ -1172,11 +1217,26 @@ function drawRoute(payload, note){
         others.map(function(p){ return '<option value="' + p.id + '">' + esc(profName(p.id)) + '</option>'; }).join('') +
         '</select><button class="ghost" data-route-act="remove" data-cust="' + c.id + '">Remove today</button></div>';
     }
-    html += '<div class="card stopcard" data-cust="' + c.id + '">' +
+    // Phase 32: rearrange controls on UNSERVICED working-set
+    // stops only (the checked-in stop is pinned, serviced stops
+    // are the bottom block — neither is reorderable). Arrows are
+    // the reliable path; the handle drags. Boundary arrows render
+    // disabled. Status dot/chip markup above is untouched.
+    var isWorking = !done && !openInfo;
+    var ordControls = '';
+    if(canEditRoute && isWorking){
+      var wi = workIdsOnScreen.indexOf(c.id);
+      ordControls = '<div class="rowbtns ordrow">' +
+        '<button class="ghost ord-btn" data-ord="up" data-cust="' + c.id + '"' + (wi <= 0 ? ' disabled' : '') + ' aria-label="Move ' + esc(c.name) + ' up in the route">↑ Up</button>' +
+        '<button class="ghost ord-btn" data-ord="down" data-cust="' + c.id + '"' + (wi < 0 || wi >= workIdsOnScreen.length - 1 ? ' disabled' : '') + ' aria-label="Move ' + esc(c.name) + ' down in the route">↓ Down</button>' +
+        '<span class="draghandle" data-drag="' + c.id + '" role="button" aria-label="Drag to reorder ' + esc(c.name) + '" title="Drag to reorder">⠿</span>' +
+        '</div>';
+    }
+    html += '<div class="card stopcard" data-cust="' + c.id + '"' + (isWorking ? ' data-work="1"' : '') + '>' +
       '<h3 data-open-cust="' + c.id + '">' + statusDot + esc(c.name) + '</h3>' +
       '<div class="muted" data-open-cust="' + c.id + '">' + esc(c.address || '') + '</div>' +
       '<div class="muted">Tech: ' + esc(techName) + '</div>' +
-      chip + statusChip + covTag + jobChip + action + controls +
+      chip + statusChip + covTag + jobChip + action + controls + ordControls +
       '</div>';
   });
   $('route-list').innerHTML = html;
@@ -1256,6 +1316,27 @@ function drawRoute(payload, note){
       var cust = payload.customers.filter(function(c){ return c.id === btn.getAttribute('data-cust'); })[0];
       if(cust && window.confirm('Remove ' + cust.name + ' from today\'s route?')) removeRouteStop(cust);
     });
+  });
+  // Phase 32: rearrange bindings — arrows, reset, drag handles.
+  // Scoped to the route list (the customer detail reuses some of
+  // the same card classes elsewhere).
+  Array.prototype.forEach.call($('route-list').querySelectorAll('[data-ord]'), function(btn){
+    btn.addEventListener('click', function(ev){
+      ev.stopPropagation();
+      if(btn.disabled) return;
+      moveRouteStop(btn.getAttribute('data-cust'), btn.getAttribute('data-ord'));
+    });
+  });
+  var resetBtn = $('route-list').querySelector('[data-route-reset]');
+  if(resetBtn){
+    resetBtn.addEventListener('click', function(ev){
+      ev.stopPropagation();
+      resetRouteOrder();
+    });
+  }
+  Array.prototype.forEach.call($('route-list').querySelectorAll('[data-drag]'), function(h){
+    h.addEventListener('click', function(ev){ ev.stopPropagation(); });
+    h.addEventListener('pointerdown', function(ev){ startRouteDrag(ev, h); });
   });
 }
 // Phase 12 override writes. An existing row is updated in place —
@@ -1364,6 +1445,7 @@ function doCheckin(customer){
       if(r.error) return queued();
       setLocalOpen(customer.id, visitId, visit.started_at);
       notifyVisitEmail(visitId, 'checkin');
+      notifyVisitSms(visitId, 'checkin');
       return info;
     }).catch(queued);
   });
@@ -1391,6 +1473,25 @@ function notifyEnroute(customerId){
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
 }
+// Phase 31: the SMS twins of the two helpers above (send-sms
+// Edge Function). Same fire-and-forget contract: never blocks or
+// changes check-in/check-out, every failure swallowed. The
+// backend enforces the customer's notification settings, the
+// customer's phone on file, and the business's carrier
+// registration status — an unregistered business simply sends
+// nothing, and email/dashboard notifications carry on unchanged.
+function notifyVisitSms(visitId, event){
+  try {
+    var p = sb.functions.invoke('send-sms', { body: { visit_id: visitId, event: event || 'checkout' } });
+    if(p && p.catch) p.catch(function(){});
+  } catch(e){ /* ignore */ }
+}
+function notifyEnrouteSms(customerId){
+  try {
+    var p = sb.functions.invoke('send-sms', { body: { customer_id: customerId, tech_id: me.id, event: 'enroute' } });
+    if(p && p.catch) p.catch(function(){});
+  } catch(e){ /* ignore */ }
+}
 function enrouteKey(customerId){ return 'cf_enroute_' + customerId + '_' + dateKey(); }
 function enrouteSent(customerId){
   try { return !!localStorage.getItem(enrouteKey(customerId)); } catch(e){ return false; }
@@ -1404,6 +1505,7 @@ function tapOnMyWay(customer){
     queueAdd({ type: 'enroute', customerId: customer.id, queuedAt: Date.now() }).then(function(){ updateQueueBar(); });
   } else {
     notifyEnroute(customer.id);
+    notifyEnrouteSms(customer.id);
   }
 }
 function doCheckoutFor(customer, openInfo){
@@ -1426,6 +1528,7 @@ function doCheckoutFor(customer, openInfo){
     return sb.from('visits').update(patch).eq('id', openInfo.visitId).then(function(r){
       if(r.error) return queued();
       notifyVisitEmail(openInfo.visitId, 'checkout');
+      notifyVisitSms(openInfo.visitId, 'checkout');
       doneLocal();
     }).catch(queued);
   });
@@ -2317,6 +2420,7 @@ function flushQueue(){
           op = sb.from('visits').upsert(item.visit).then(function(r){
             if(r.error) throw r.error;
             notifyVisitEmail(item.visit.id, 'checkin');
+            notifyVisitSms(item.visit.id, 'checkin');
           });
         } else if(item.type === 'details'){
           op = Promise.all((item.photoDataUrls || []).map(dataURLToBlob)).then(function(blobs){
@@ -2327,12 +2431,13 @@ function flushQueue(){
             if(r.error) throw r.error;
             clearLocalOpen(item.customerId, item.visitId);
             notifyVisitEmail(item.visitId, 'checkout');
+            notifyVisitSms(item.visitId, 'checkout');
           });
         } else if(item.type === 'enroute'){
           // Fire-and-forget like the online path — notifyEnroute
           // swallows its own failures, and the backend's per-day
           // guard makes a duplicate flush harmless.
-          op = Promise.resolve().then(function(){ notifyEnroute(item.customerId); });
+          op = Promise.resolve().then(function(){ notifyEnroute(item.customerId); notifyEnrouteSms(item.customerId); });
         } else {
           // Legacy queue item (pre one-tap): a whole visit saved in one go.
           op = Promise.all((item.photoDataUrls || []).map(dataURLToBlob)).then(function(blobs){
@@ -2707,6 +2812,195 @@ function optimizeTodaysStops(rows){
   // back to the incoming order untouched.
   if(orderedWork.length !== workRows.length) return { rows: rows, miles: miles, improved: false };
   return { rows: openRows.concat(orderedWork, doneRows), miles: miles, improved: true };
+}
+/* ---------------- Phase 32: manual route rearrange ----------------
+   Carter (2026-12-04): "Tech must be able to rearrange their
+   route. And keep it that way." A tech (or the owner viewing that
+   tech's route) reorders the UNSERVICED working set with arrows
+   or by dragging; the order is saved server-side in route_orders
+   per (business, membership, weekday) and stands week to week.
+   A saved manual order wins completely: the Phase 30 optimizer
+   never runs on top of it, re-renders never re-sort it away, and
+   only an explicit "Reset to optimized" clears it.
+   The status system is untouched: rows are the SAME objects with
+   their tiers/colors/symbols; the checked-in stop stays pinned
+   first and serviced stops stay at the bottom in completion
+   order (last completed last) — the manual order governs the
+   sequence WITHIN the working set only. A stop that joins the
+   route and is not in the saved order appends at the END of the
+   working set; a stop that left drops out silently. */
+var routeOrderState = { membershipId: null, weekday: null, ids: null };
+var routeViewCtx = null;    // what drawRoute last put on screen
+var lastRoutePayload = null;
+// Where the manual ids for this render come from: the payload
+// (loaded fresh in finishRenderRoute, or restored from the
+// route cache — both carry manualOrderIds), falling back to the
+// in-session state for payloads that predate Phase 32.
+function resolveManualOrderIds(payload, membershipId, weekday){
+  if(payload && payload.manualOrderIds !== undefined) return payload.manualOrderIds;
+  if(routeOrderState.membershipId === membershipId && routeOrderState.weekday === weekday) return routeOrderState.ids;
+  return null;
+}
+// Pure: apply a saved manual order to tier-sorted rows. Returns
+// null when there is no saved order (empty list included — an
+// empty save carries no arrangement). Otherwise returns
+// {rows, workingIds}: checked-in first, working set in saved
+// order with unlisted stops appended at the end in their
+// incoming relative order, serviced block last untouched.
+function applyManualRouteOrder(rows, savedIds){
+  if(!savedIds || !savedIds.length) return null;
+  var open = [], work = [], done = [];
+  (rows || []).forEach(function(r){
+    if(r.done) done.push(r);
+    else if(r.openInfo) open.push(r);
+    else work.push(r);
+  });
+  var byId = {};
+  work.forEach(function(r){ byId[r.c.id] = r; });
+  var used = {}, ordered = [];
+  savedIds.forEach(function(id){
+    if(byId[id] && !used[id]){ used[id] = true; ordered.push(byId[id]); }
+  });
+  work.forEach(function(r){
+    if(!used[r.c.id]){ used[r.c.id] = true; ordered.push(r); }
+  });
+  return { rows: open.concat(ordered, done), workingIds: ordered.map(function(r){ return r.c.id; }) };
+}
+// Pure: one arrow move — swap a stop with its neighbor. Boundary
+// and unknown ids return the list unchanged.
+function moveRouteStopId(ids, customerId, dir){
+  var list = (ids || []).slice();
+  var i = list.indexOf(customerId);
+  if(i < 0) return list;
+  var j = dir === 'up' ? i - 1 : i + 1;
+  if(j < 0 || j >= list.length) return list;
+  var t = list[i]; list[i] = list[j]; list[j] = t;
+  return list;
+}
+// Pure: drag placement — remove a stop and re-insert it at
+// targetIndex (clamped), shifting the others.
+function placeRouteStopId(ids, customerId, targetIndex){
+  var list = (ids || []).slice();
+  var i = list.indexOf(customerId);
+  if(i < 0) return list;
+  list.splice(i, 1);
+  var t = Math.max(0, Math.min(targetIndex, list.length));
+  list.splice(t, 0, customerId);
+  return list;
+}
+// Straight-line miles for the working set in its CURRENT order
+// (same basis as the Phase 30 line: geocoded working stops only,
+// live fix as the start when there is one). Null when no working
+// stop has coordinates — the line then just omits the mileage.
+function routeWorkingMiles(rows){
+  var cache = geoCache();
+  var stops = [];
+  (rows || []).forEach(function(r){
+    if(r.done || r.openInfo) return;
+    var addr = (r.c.address || '').trim();
+    var hit = addr ? cache[addr] : null;
+    stops.push({ lat: hit && hit.lat != null ? hit.lat : null, lng: hit && hit.lng != null ? hit.lng : null });
+  });
+  if(!stops.some(function(s){ return !!routeStopPt(s); })) return null;
+  var startPoint = (typeof mapState !== 'undefined' && mapState && mapState.myPos)
+    ? { lat: mapState.myPos.lat, lng: mapState.myPos.lng } : null;
+  return routePathMiles(stops, startPoint);
+}
+function moveRouteStop(customerId, dir){
+  var ctx = routeViewCtx;
+  if(!ctx || !ctx.workingIds) return;
+  var next = moveRouteStopId(ctx.workingIds, customerId, dir);
+  if(next.join('') === ctx.workingIds.join('')) return;
+  saveRouteOrder(next);
+}
+// Save the order for the VIEWED tech (routeViewCtx.membershipId):
+// when the owner rearranges a tech's route, they are editing that
+// tech's saved order — same row, same table. The screen updates
+// optimistically from the in-session state; a failed write is
+// surfaced, never silent.
+function saveRouteOrder(ids){
+  var ctx = routeViewCtx;
+  if(!ctx || !ctx.membershipId) return;
+  routeOrderState = { membershipId: ctx.membershipId, weekday: ctx.weekday, ids: ids.slice() };
+  if(lastRoutePayload) lastRoutePayload.manualOrderIds = ids.slice();
+  ctx.workingIds = ids.slice();
+  ctx.manualActive = true;
+  if(lastRoutePayload) drawRoute(lastRoutePayload);
+  sb.from('route_orders').upsert({
+    business_id: me.business_id, membership_id: ctx.membershipId, weekday: ctx.weekday,
+    ordered_customer_ids: ids, updated_at: new Date().toISOString()
+  }, { onConflict: 'business_id,membership_id,weekday' }).then(function(r){
+    if(r && r.error) showErr('route-err', 'Could not save the route order — it is kept on this screen, but may not stick. ' + (r.error.message || ''));
+  });
+}
+// "Reset to optimized": delete the saved row and re-render — the
+// Phase 30 optimizer (or plain tier order) takes over again.
+function resetRouteOrder(){
+  var ctx = routeViewCtx;
+  if(!ctx || !ctx.membershipId) return;
+  routeOrderState = { membershipId: ctx.membershipId, weekday: ctx.weekday, ids: null };
+  if(lastRoutePayload) lastRoutePayload.manualOrderIds = null;
+  ctx.manualActive = false;
+  if(lastRoutePayload) drawRoute(lastRoutePayload);
+  sb.from('route_orders').delete()
+    .eq('business_id', me.business_id).eq('membership_id', ctx.membershipId).eq('weekday', ctx.weekday)
+    .then(function(r){
+      if(r && r.error) showErr('route-err', 'Could not clear the saved route order. ' + (r.error.message || ''));
+    });
+}
+/* Drag (pointer events, so it works with touch): pressing the
+   handle lifts the card; moving the finger slides it (siblings
+   stay put); releasing commits the drop position computed from
+   the other cards' midpoints — the same placeRouteStopId the
+   harness exercises. A plain tap on the handle does nothing. */
+var routeDrag = null;
+function startRouteDrag(ev, handle){
+  if(ev.button != null && ev.button > 0) return;
+  var card = handle.closest ? handle.closest('.stopcard') : null;
+  if(!card || !routeViewCtx) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  var cards = Array.prototype.slice.call($('route-list').querySelectorAll('.stopcard[data-work="1"]'));
+  var idx = cards.indexOf(card);
+  if(idx < 0) return;
+  routeDrag = {
+    id: handle.getAttribute('data-drag'), card: card, index: idx,
+    startY: ev.clientY, target: idx,
+    rects: cards.map(function(c){ var r = c.getBoundingClientRect(); return { top: r.top, height: r.height }; })
+  };
+  card.classList.add('dragging');
+  try { handle.setPointerCapture(ev.pointerId); } catch(e){}
+  handle.addEventListener('pointermove', onRouteDragMove);
+  handle.addEventListener('pointerup', onRouteDragEnd);
+  handle.addEventListener('pointercancel', onRouteDragEnd);
+}
+function onRouteDragMove(ev){
+  if(!routeDrag) return;
+  ev.preventDefault();
+  var dy = ev.clientY - routeDrag.startY;
+  routeDrag.card.style.transform = 'translateY(' + dy + 'px)';
+  // Drop position: how many OTHER working cards' midpoints the
+  // pointer has passed.
+  var y = ev.clientY, target = 0;
+  routeDrag.rects.forEach(function(r, i){
+    if(i === routeDrag.index) return;
+    if(y > r.top + r.height / 2) target++;
+  });
+  routeDrag.target = target;
+}
+function onRouteDragEnd(ev){
+  var handle = ev.currentTarget;
+  handle.removeEventListener('pointermove', onRouteDragMove);
+  handle.removeEventListener('pointerup', onRouteDragEnd);
+  handle.removeEventListener('pointercancel', onRouteDragEnd);
+  if(!routeDrag) return;
+  var drag = routeDrag;
+  routeDrag = null;
+  drag.card.classList.remove('dragging');
+  drag.card.style.transform = '';
+  if(drag.target === drag.index || !routeViewCtx) return;
+  var next = placeRouteStopId(routeViewCtx.workingIds, drag.id, drag.target);
+  if(next.join('') !== routeViewCtx.workingIds.join('')) saveRouteOrder(next);
 }
 // Pure directory ordering (exercised in Node), Phase 24 tiers:
 // overdue first (most days overdue first), then due today, then
@@ -5819,6 +6113,181 @@ $('btn-dose-save').addEventListener('click', function(){
     chlorine: $('sd-dose-chlorine').value,
     acid: $('sd-dose-acid').value
   } }, 'dose-ok');
+});
+
+/* ---------------- Phase 31: customer texting (owner-only) -------
+   Settings → Texting. The owner enters the business's legal
+   details once; the register-texting Edge Function files the
+   carrier registration (A2P 10DLC) from the business_texting
+   row and keeps its status current. Techs never see the card
+   (owner-card) and RLS gives them no read on the table at all —
+   the EIN in particular never leaves this card: it is shown
+   only masked, and never rendered into any list or report. */
+var textingProfile = null;
+function einDigits(v){ return String(v == null ? '' : v).replace(/\D/g, ''); }
+function validEin(v){ return einDigits(v).length === 9; }
+function maskEin(ein){
+  var d = einDigits(ein);
+  if(d.length < 4) return '•••••••••';
+  return '••-•••' + d.slice(-4);
+}
+function smsToE164(v){
+  var d = String(v == null ? '' : v).replace(/\D/g, '');
+  if(d.length === 11 && d.charAt(0) === '1') d = d.slice(1);
+  return d.length === 10 ? '+1' + d : null;
+}
+function fmtUsPhone(v){
+  var d = String(v == null ? '' : v).replace(/\D/g, '');
+  if(d.length === 11 && d.charAt(0) === '1') d = d.slice(1);
+  if(d.length !== 10) return String(v || '');
+  return '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6);
+}
+// sms_log.kind for an app event (mirrors the send-sms copy).
+function smsKindForEvent(event){
+  if(event === 'enroute' || event === 'checkin') return 'on_my_way';
+  if(event === 'checkout') return 'complete';
+  return null;
+}
+// The app-side picture of the send-sms gate: a text can only go
+// out when the customer has a number on file AND the business's
+// registration is approved with a provisioned number. (The
+// backend re-checks all of this server-side; this helper drives
+// Settings copy and is covered by the harness.)
+function smsChannelEligible(customer, profile){
+  return !!(
+    customer && String(customer.phone || '').trim() &&
+    profile && profile.status === 'approved' &&
+    profile.texting_phone_number
+  );
+}
+function textingStatusInfo(profile){
+  if(!profile || !profile.status || profile.status === 'not_started'){
+    return {
+      headline: 'Not set up yet',
+      detail: 'Fill in your business details below and submit. Registration usually takes a few business days, and texting turns on by itself once the carriers approve it.'
+    };
+  }
+  if(profile.status === 'pending'){
+    return {
+      headline: 'Registration submitted',
+      detail: 'Texting turns on once the carriers approve your registration (usually a few business days). Nothing more is needed from you.' +
+        (profile.texting_phone_number ? ' Your texting number will be ' + fmtUsPhone(profile.texting_phone_number) + '.' : '')
+    };
+  }
+  if(profile.status === 'approved'){
+    return {
+      headline: 'Texting is on',
+      detail: 'Your customers are texted from ' + fmtUsPhone(profile.texting_phone_number) +
+        ', following each customer\'s notification settings. Customers can reply STOP at any time to opt out.'
+    };
+  }
+  return {
+    headline: 'Registration needs attention',
+    detail: profile.rejection_reason || 'The carriers could not verify the business details. Check them below and resubmit.'
+  };
+}
+function drawTextingStatus(){
+  var info = textingStatusInfo(textingProfile);
+  var st = $('txt-status');
+  if(st) st.innerHTML = '<strong>' + esc(info.headline) + '</strong>' + (info.detail ? '<br>' + esc(info.detail) : '');
+  var btn = $('btn-texting-save');
+  if(btn){
+    btn.textContent = textingProfile && textingProfile.status === 'approved'
+      ? 'Save changes'
+      : (textingProfile && textingProfile.status === 'pending' ? 'Resubmit registration' : 'Save & submit registration');
+  }
+}
+function toggleTextingEin(){
+  var sole = $('txt-biz-type') && $('txt-biz-type').value === 'sole_proprietor';
+  if($('txt-ein')) $('txt-ein').disabled = !!sole;
+}
+function drawTextingSettings(){
+  var p = textingProfile || {};
+  if($('txt-legal-name')) $('txt-legal-name').value = p.legal_business_name || '';
+  if($('txt-biz-type')) $('txt-biz-type').value = p.business_type || 'llc';
+  // The stored EIN is never written back into the input — the
+  // field starts empty and its placeholder shows the masked
+  // value on file. Saving with the field empty keeps the EIN.
+  if($('txt-ein')){
+    $('txt-ein').value = '';
+    $('txt-ein').placeholder = p.ein ? maskEin(p.ein) + ' (on file)' : '12-3456789';
+  }
+  if($('txt-street')) $('txt-street').value = p.addr_street || '';
+  if($('txt-city')) $('txt-city').value = p.addr_city || '';
+  if($('txt-state')) $('txt-state').value = p.addr_state || '';
+  if($('txt-zip')) $('txt-zip').value = p.addr_zip || '';
+  if($('txt-mobile')) $('txt-mobile').value = p.contact_mobile || '';
+  toggleTextingEin();
+  drawTextingStatus();
+}
+function renderTextingSettings(){
+  if(!me || me.role !== 'owner') return;
+  sb.from('business_texting').select('*').eq('business_id', me.business_id).maybeSingle().then(function(r){
+    textingProfile = (r && r.data) || null;
+    drawTextingSettings();
+    if(textingProfile && textingProfile.status === 'pending') refreshTextingStatus();
+  });
+}
+// While a registration is pending, opening Settings polls the
+// backend once; if the status moved, the card re-renders with
+// the fresh row (number included).
+function refreshTextingStatus(){
+  try {
+    var p = sb.functions.invoke('register-texting', { body: { action: 'refresh_status', business_id: me.business_id } });
+    if(p && p.then) p.then(function(res){
+      var data = (res && res.data) || {};
+      if(data.status && textingProfile && data.status !== textingProfile.status) renderTextingSettings();
+    }).catch(function(){});
+  } catch(e){ /* ignore */ }
+}
+if($('txt-biz-type')) $('txt-biz-type').addEventListener('change', toggleTextingEin);
+if($('btn-texting-save')) $('btn-texting-save').addEventListener('click', function(){
+  if(!me || me.role !== 'owner') return;
+  showErr('txt-err', ''); showOk('txt-ok', '');
+  var legal = $('txt-legal-name').value.trim();
+  if(!legal){ showErr('txt-err', 'Add your legal business name — exactly as it appears on your tax paperwork.'); return; }
+  var type = $('txt-biz-type').value;
+  var sole = type === 'sole_proprietor';
+  var einTyped = $('txt-ein').value.trim();
+  var ein = einTyped ? einDigits(einTyped) : (textingProfile && textingProfile.ein ? einDigits(textingProfile.ein) : '');
+  if(!sole && ein.length !== 9){ showErr('txt-err', 'Add your 9-digit EIN — or choose Sole proprietor if the business has no EIN.'); return; }
+  var mobile = $('txt-mobile').value.trim();
+  if(sole && !smsToE164(mobile)){ showErr('txt-err', 'Add your mobile number — the carriers text a one-time verification code to it.'); return; }
+  var row = {
+    business_id: me.business_id,
+    legal_business_name: legal,
+    business_type: type,
+    ein: sole ? null : ein,
+    addr_street: $('txt-street').value.trim(),
+    addr_city: $('txt-city').value.trim(),
+    addr_state: $('txt-state').value.trim(),
+    addr_zip: $('txt-zip').value.trim(),
+    contact_mobile: mobile,
+    updated_at: new Date().toISOString()
+  };
+  sb.from('business_texting').upsert(row, { onConflict: 'business_id' }).then(function(r){
+    if(r.error){ showErr('txt-err', 'Could not save: ' + r.error.message); return; }
+    textingProfile = Object.assign({}, textingProfile || {}, row);
+    drawTextingSettings();
+    showOk('txt-ok', 'Saved — submitting your registration…');
+    var p = sb.functions.invoke('register-texting', { body: { action: 'register', business_id: me.business_id } });
+    if(p && p.then) p.then(function(res){
+      var data = (res && res.data) || {};
+      if(data.ok){
+        showOk('txt-ok', 'Registration submitted — texting turns on once the carriers approve it (usually a few business days).');
+      } else if(data.reason === 'not_switched_on'){
+        showOk('txt-ok', 'Saved. Your details are on file — registration is submitted automatically once the platform messaging account is connected, and nothing more is needed from you.');
+      } else if(data.reason){
+        showErr('txt-err', 'Registration could not be submitted: ' + data.reason);
+      } else {
+        showErr('txt-err', 'Registration could not be submitted. Check the details and try again.');
+      }
+      renderTextingSettings();
+    }).catch(function(){
+      showOk('txt-ok', 'Saved.');
+      renderTextingSettings();
+    });
+  });
 });
 function renderTypes(){
   editTypes = ((business && business.settings && business.settings.service_types) || []).slice();

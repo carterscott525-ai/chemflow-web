@@ -54,6 +54,14 @@
   .hidden{ display:none !important; }
   .stopcard{ cursor:pointer; }
   .stopcard:active{ background:#f4fafb; }
+  /* Phase 32: manual route rearrange — arrow buttons and the
+     drag handle get real touch targets (>=44px); the handle
+     never scrolls the page mid-drag (touch-action:none), and a
+     card being dragged lifts above its siblings. */
+  .ord-btn{ min-height:44px; }
+  .ord-btn:disabled{ opacity:.35; }
+  .draghandle{ flex:none; width:48px; min-height:44px; display:flex; align-items:center; justify-content:center; font-size:22px; color:var(--mut); border:1px dashed var(--line); border-radius:10px; background:#fff; touch-action:none; cursor:grab; user-select:none; -webkit-user-select:none; }
+  .stopcard.dragging{ opacity:.88; box-shadow:0 8px 20px rgba(0,0,0,.28); position:relative; z-index:5; }
   .queuebar{ background:#fdf3e0; color:var(--amber); border:1px solid #ecd9ac; border-radius:10px; padding:10px 12px; font-size:14px; margin-bottom:12px; display:none; }
   .stepitem{ display:flex; gap:8px; align-items:center; margin-bottom:8px; }
   .stepitem input{ flex:1; }
@@ -695,6 +703,38 @@
         <button class="primary" id="btn-dose-save">Save dosing defaults</button>
         <div class="ok" id="dose-ok"></div>
         <div class="err" id="dose-err"></div>
+      </div>
+      <div class="card owner-card" id="texting-card">
+        <h3>Texting</h3>
+        <p class="muted">Text your customers from your own local number — the "on my way" heads-up and the "service complete" message, following each customer's notification settings. US carriers require every business to register before it can send texts; that registration is the law's anti-spam system, it is filed for you from the details below, and it usually takes a few business days to be approved. Your customers can't be texted until it is approved.</p>
+        <div id="txt-status" class="muted"></div>
+        <label>Legal business name</label>
+        <input id="txt-legal-name" type="text" autocomplete="off" placeholder="Exactly as on your tax paperwork">
+        <p class="muted">This must match your tax paperwork exactly — the carriers check it against your EIN, and a mismatch is the most common reason a registration is rejected.</p>
+        <div class="grid2">
+          <div><label>Business type</label><select id="txt-biz-type">
+            <option value="llc">LLC</option>
+            <option value="corporation">Corporation</option>
+            <option value="partnership">Partnership</option>
+            <option value="nonprofit">Non-profit</option>
+            <option value="sole_proprietor">Sole proprietor (no EIN)</option>
+          </select></div>
+          <div><label>EIN</label><input id="txt-ein" type="text" inputmode="numeric" autocomplete="off" placeholder="12-3456789"></div>
+        </div>
+        <label>Business street address</label>
+        <input id="txt-street" type="text" autocomplete="off">
+        <div class="grid2">
+          <div><label>City</label><input id="txt-city" type="text" autocomplete="off"></div>
+          <div><label>State</label><input id="txt-state" type="text" autocomplete="off" placeholder="CA"></div>
+        </div>
+        <div class="grid2">
+          <div><label>ZIP</label><input id="txt-zip" type="text" inputmode="numeric" autocomplete="off"></div>
+          <div><label>Your mobile number</label><input id="txt-mobile" type="tel" autocomplete="off" placeholder="(555) 123-4567"></div>
+        </div>
+        <p class="muted" id="txt-mobile-hint">If you're a sole proprietor, the carriers text a one-time verification code to your mobile. Either way, this number is the contact on your registration — it is never shown to your customers.</p>
+        <button class="primary" id="btn-texting-save">Save &amp; submit registration</button>
+        <div class="ok" id="txt-ok"></div>
+        <div class="err" id="txt-err"></div>
       </div>
       <div class="card owner-card">
         <h3>Service types</h3>
