@@ -280,6 +280,7 @@
       <div class="card">
         <h3>Photos</h3>
         <input id="ci-photos" type="file" accept="image/*" multiple>
+        <div class="photoprev" id="ci-savedphotos"></div>
         <div class="photoprev" id="ci-photoprev"></div>
         <label>Notes (optional)</label>
         <textarea id="ci-notes" placeholder="Anything the office should know…"></textarea>
@@ -326,10 +327,11 @@
           <label>Amount ($)</label><input id="qf-amount" type="number" step="0.01" inputmode="decimal">
           <label>Details (optional)</label><textarea id="qf-details" placeholder="What's included…"></textarea>
           <h4 style="margin:14px 0 4px">Service plan (optional)</h4>
-          <p class="muted">Assign a technician and a service day to make this quote a recurring service plan. Approving it puts the pool on that technician's route on the service day, following the frequency and dates below.</p>
+          <p class="muted">Assign a technician and pick a service day to make this quote a recurring service plan. Leave the day on "No set day" for a one-off quote. Approving it puts the pool on that technician's route on the service day, following the frequency and dates below.</p>
           <label>Technician</label><select id="qf-tech"></select>
           <div class="grid2">
             <div><label>Service day</label><select id="qf-day">
+              <option value="" selected>No set day</option>
               <option>Monday</option><option>Tuesday</option><option>Wednesday</option>
               <option>Thursday</option><option>Friday</option><option>Saturday</option><option>Sunday</option>
             </select></div>
@@ -349,6 +351,7 @@
           </div>
         </div>
         <div class="ok" id="quotes-ok"></div>
+        <div class="err" id="quotes-err"></div>
         <div class="card" id="quotes-filter-card">
           <label>Search quotes</label>
           <input id="quotes-search" type="search" placeholder="Search title, details, or customer…">
@@ -371,7 +374,7 @@
 
       <div id="office-jobs" class="hidden">
         <div class="card" id="job-form-card">
-          <h3>New job</h3>
+          <h3 id="job-form-title">New job</h3>
           <div class="err" id="jf-err"></div>
           <label>Customer</label><select id="jf-customer"></select>
           <label>Title</label><input id="jf-title" type="text" placeholder="e.g. Filter clean">
@@ -385,6 +388,7 @@
           </div>
           <label>Details (optional)</label><textarea id="jf-details" placeholder="Notes for the tech…"></textarea>
           <button class="primary" id="btn-job-save">Save job</button>
+          <div class="rowbtns"><button class="ghost hidden" id="btn-job-cancel">Cancel edit</button></div>
         </div>
         <div id="jobs-list"></div>
       </div>
@@ -532,7 +536,7 @@
         <label>Technician's email</label>
         <input id="inv-email" type="email" placeholder="tech@email.com">
         <button class="primary" id="btn-invite">Send invite</button>
-        <p class="muted">They get an email invitation. With a free account under that email the invitation is waiting in their Team tab — new accounts join your business automatically.</p>
+        <p class="muted">The invite is saved here. Share the app link with them directly and have them sign up with this email — an invitation email only goes out if email is set up. With an account under that email the invitation is waiting in their Team tab — new accounts join your business automatically.</p>
         <div id="inv-pending"></div>
       </div>
     </div>
@@ -556,6 +560,7 @@
         </div>
         <button class="primary" id="btn-steps-save">Save checklist</button>
         <div class="ok" id="steps-ok"></div>
+        <div class="err" id="steps-err"></div>
       </div>
       <div class="card owner-card">
         <h3>Business defaults</h3>
@@ -568,6 +573,7 @@
         </div>
         <button class="primary" id="btn-defaults-save">Save defaults</button>
         <div class="ok" id="sd-ok"></div>
+        <div class="err" id="sd-err"></div>
       </div>
       <div class="card owner-card">
         <h3>Service types</h3>
@@ -578,6 +584,7 @@
         </div>
         <button class="primary" id="btn-types-save">Save service types</button>
         <div class="ok" id="types-ok"></div>
+        <div class="err" id="types-err"></div>
       </div>
       <div class="card hidden" id="devices-card">
         <h3>My devices</h3>

@@ -11,6 +11,15 @@ if(!window.CF_CONFIG || !window.CF_CONFIG.url || window.CF_CONFIG.url.indexOf('Y
   document.body.innerHTML = '<p style="padding:20px;font-family:sans-serif">ChemFlow is not configured yet (missing backend keys in config.js).</p>';
   return;
 }
+// Phase 21: if the Supabase CDN script did not load (offline cold
+// start, CDN hiccup), say so plainly instead of dying on an undefined
+// global and leaving a blank app.
+if(!window.supabase || !window.supabase.createClient){
+  document.body.innerHTML = '<div style="padding:32px 20px;font-family:sans-serif;max-width:480px;margin:40px auto;text-align:center">' +
+    '<h2 style="margin:0 0 10px">Couldn\'t load — check your connection and reopen the app</h2>' +
+    '<p style="color:#555">ChemFlow needs a connection the first time it opens. Check your signal or Wi-Fi, then close and reopen the app.</p></div>';
+  return;
+}
 var sb = window.supabase.createClient(window.CF_CONFIG.url, window.CF_CONFIG.anonKey);
 
 // Steps seeded for a new business's "Standard Visit" template — the exact
@@ -28,6 +37,7 @@ var profilesMap = {};   // id -> profile
 var template = null;    // checklist template row
 var ci = null;          // active check-in state
 var editingCustomerId = null;
+var editingJobId = null;      // Phase 21: job the Office form is editing (null = new job)
 var editingQuoteId = null;    // Phase 17: quote the Office form is editing
 var editingQuote = null;      // Phase 17: that quote's row as loaded (pre-edit)
 var coverageRequests = [];    // Phase 7: coverage_requests rows for my business
@@ -42,6 +52,25 @@ function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(
 function num(id){ var v = $(id).value.trim(); if(v === '') return null; var n = parseFloat(v); return isNaN(n) ? null : n; }
 function showErr(id, msg){ var e = $(id); if(!e) return; e.textContent = msg || ''; e.style.display = msg ? 'block' : 'none'; }
 function showOk(id, msg){ var e = $(id); if(!e) return; e.textContent = msg || ''; e.style.display = msg ? 'block' : 'none'; }
+// Phase 21: disable a button while its save is in flight; the returned
+// function restores it (enabled + original label) when the work settles.
+function guardBtn(btn){
+  if(!btn || btn.disabled) return null;
+  var orig = btn.textContent;
+  btn.disabled = true;
+  return function(){ btn.disabled = false; btn.textContent = orig; };
+}
+// Phase 21 (S6): fetch with a hard timeout so a slow device endpoint
+// can never leave Refresh / Dose spinning forever.
+function fetchWithTimeout(url, opts, ms){
+  opts = opts || {};
+  if(typeof AbortController === 'undefined') return fetch(url, opts);
+  var ctl = new AbortController();
+  opts.signal = ctl.signal;
+  var t = setTimeout(function(){ try { ctl.abort(); } catch(e){} }, ms || 45000);
+  return fetch(url, opts).then(function(r){ clearTimeout(t); return r; }, function(e){ clearTimeout(t); throw e; });
+}
+function fetchTimedOut(e){ return !!(e && (e.name === 'AbortError' || /abort/i.test(String(e && e.message || '')))); }
 function todayName(){ return new Date().toLocaleDateString('en-US', { weekday: 'long' }); }
 function dateKey(){ return new Date().toLocaleDateString('en-CA'); } // YYYY-MM-DD local
 function dayBoundsISO(){
@@ -199,18 +228,20 @@ $('btn-auth-main').addEventListener('click', function(){
   var email = $('auth-email').value.trim(), pw = $('auth-password').value;
   showErr('auth-err',''); showOk('auth-ok','');
   if(!email || !pw){ showErr('auth-err','Enter your email and password.'); return; }
+  var restoreAuth = guardBtn($('btn-auth-main'));
+  if(!restoreAuth) return;
   if(signupMode){
     localStorage.setItem('cf_pending_biz', JSON.stringify({ bizName: $('auth-bizname').value.trim(), name: $('auth-name').value.trim() }));
     sb.auth.signUp({ email: email, password: pw }).then(function(r){
-      if(r.error){ showErr('auth-err', r.error.message); return; }
-      if(!r.data.session){ showOk('auth-ok','Account created — check your email to confirm, then sign in.'); setAuthMode(false); return; }
+      if(r.error){ if(restoreAuth) restoreAuth(); showErr('auth-err', r.error.message); return; }
+      if(!r.data.session){ if(restoreAuth) restoreAuth(); showOk('auth-ok','Account created — check your email to confirm, then sign in.'); setAuthMode(false); return; }
       rememberEmail(email); // Phase 20: a session-creating sign-up signs in too
       authLinkBlocked = false; // explicit fresh sign-in supersedes an expired-link landing
       boot();
     });
   } else {
     sb.auth.signInWithPassword({ email: email, password: pw }).then(function(r){
-      if(r.error){ showErr('auth-err', r.error.message); return; }
+      if(r.error){ if(restoreAuth) restoreAuth(); showErr('auth-err', r.error.message); return; }
       rememberEmail(email); // Phase 20: fastest sign-in on this device next time
       authLinkBlocked = false; // explicit fresh sign-in supersedes an expired-link landing
       boot();
@@ -625,10 +656,11 @@ function enterApp(){
   $('view-app').classList.remove('hidden');
   $('tabbar').classList.remove('hidden');
   $('btn-signout').classList.remove('hidden');
-  // Settings are owner-only (Carter, 2026-11-28): techs don't see the tab
-  // at all. RLS enforces the same rule on the data (phase3.sql).
-  var settingsBtn = document.querySelector('nav.tabs button[data-tab="settings"]');
-  if(settingsBtn) settingsBtn.classList.toggle('hidden', me.role !== 'owner');
+  // Phase 21: the Settings tab button stays visible for techs too —
+  // Phase 18 put "My service reminders" there. showTab('settings')
+  // hides the owner-only cards from techs, and RLS enforces the same
+  // rule on the data (phase3.sql), so techs still change nothing
+  // permanent (Carter, 2026-11-28).
   sb.from('businesses').select('*').eq('id', me.business_id).single().then(function(b){
     business = b.data || { name: 'ChemFlow' };
     $('hdr-sub').textContent = business.name + ' · ' + (me.name || me.email) + (me.role === 'owner' ? ' (owner)' : ' (tech)');
@@ -638,7 +670,6 @@ function enterApp(){
       loadCoverage();
       loadMyInvites();
       showTab('route');
-      renderRoute();
       renderTeam();
       renderSteps();
       updateQueueBar();
@@ -949,7 +980,8 @@ function drawRoute(payload, note){
     var action = '';
     if(openInfo){
       action = ' <span class="chip done">Checked in · ' + esc(fmtTime(openInfo.startedAt)) + '</span>' +
-        '<div class="rowbtns"><button class="ghost" data-act="details" data-cust="' + c.id + '">Add details</button>' +
+        '<div class="rowbtns"><a class="btnlink" data-navlink href="https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(c.address || c.name) + '" target="_blank" rel="noopener">Navigate</a>' +
+        '<button class="ghost" data-act="details" data-cust="' + c.id + '">Add details</button>' +
         '<button class="ghost" data-act="checkout" data-cust="' + c.id + '">Check Out</button></div>';
     } else if(done){
       action = ' <span class="chip done">Visited today</span>';
@@ -964,7 +996,8 @@ function drawRoute(payload, note){
       if(c.technician_id === me.id && !c._coveringFor){
         covBtn = '<div class="rowbtns"><button class="ghost" data-act="coverage" data-cust="' + c.id + '">Request coverage</button></div>';
       }
-      action = '<div class="rowbtns">' + enrouteBtn + '<button class="ghost" data-act="checkin" data-cust="' + c.id + '">Check In</button></div>' + covBtn;
+      action = '<div class="rowbtns">' + enrouteBtn + '<a class="btnlink" data-navlink href="https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(c.address || c.name) + '" target="_blank" rel="noopener">Navigate</a>' +
+        '<button class="ghost" data-act="checkin" data-cust="' + c.id + '">Check In</button></div>' + covBtn;
     }
     var controls = '';
     if(canEditRoute){
@@ -1000,6 +1033,9 @@ function drawRoute(payload, note){
       if(cust) openCustomerDetail(cust);
     });
   });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-navlink]'), function(a){
+    a.addEventListener('click', function(ev){ ev.stopPropagation(); });
+  });
   Array.prototype.forEach.call(document.querySelectorAll('[data-act]'), function(btn){
     btn.addEventListener('click', function(ev){
       ev.stopPropagation();
@@ -1009,7 +1045,10 @@ function drawRoute(payload, note){
       var act = btn.getAttribute('data-act');
       if(act === 'checkin'){
         btn.disabled = true; btn.textContent = 'Checking in…';
-        doCheckin(cust).then(function(){ renderRoute(); });
+        doCheckin(cust).then(function(){ renderRoute(); }).catch(function(){
+          btn.disabled = false; btn.textContent = 'Check In';
+          showErr('route-err','Could not check in to ' + cust.name + ' — nothing was saved. Check your signal and try again.');
+        });
       } else if(act === 'enroute'){
         btn.disabled = true; btn.textContent = 'Sending…';
         tapOnMyWay(cust);
@@ -1026,7 +1065,14 @@ function drawRoute(payload, note){
           : (localRec ? { visitId: localRec.visitId, startedAt: localRec.startedAt } : null);
         if(info){
           btn.disabled = true; btn.textContent = 'Checking out…';
-          doCheckoutFor(cust, info).then(function(){ renderRoute(); });
+          // Phase 21: if this visit is open in the check-in view, flush
+          // its unsaved details first — never close over them.
+          flushCiDetailsIfOpen(info.visitId).then(function(){
+            return doCheckoutFor(cust, info);
+          }).then(function(){ renderRoute(); }).catch(function(){
+            btn.disabled = false; btn.textContent = 'Check Out';
+            showErr('route-err','Could not check out of ' + cust.name + ' — try again; if you were editing its details, they are still open in the visit view.');
+          });
         }
       }
     });
@@ -1228,7 +1274,7 @@ function openCheckin(customer, routePayload){
   var openInfo = serverOpen
     ? { visitId: serverOpen.id, startedAt: serverOpen.started_at }
     : (localRec ? { visitId: localRec.visitId, startedAt: localRec.startedAt } : null);
-  ci = { customer: customer, visitId: openInfo ? openInfo.visitId : null, startedAt: openInfo ? new Date(openInfo.startedAt) : null, photos: [], steps: steps };
+  ci = { customer: customer, visitId: openInfo ? openInfo.visitId : null, startedAt: openInfo ? new Date(openInfo.startedAt) : null, photos: [], steps: steps, savedPhotos: [], removedPhotos: [], extraChemicals: [] };
   stopMapWatch();
   ['route','notifications','office','coverage','team','settings'].forEach(function(t){ $('tab-' + t).classList.add('hidden'); });
   $('tab-customer').classList.add('hidden');
@@ -1261,6 +1307,7 @@ function openCheckin(customer, routePayload){
     return '<label class="checkrow"><input type="checkbox" id="ci-step-' + i + '"><span>' + esc(s) + '</span></label>';
   }).join('');
   $('ci-photoprev').innerHTML = '';
+  var savedWrap = $('ci-savedphotos'); if(savedWrap) savedWrap.innerHTML = '';
   $('ci-photos').value = '';
   // Chemicals added always start blank for the visit being opened.
   $('ci-chem-acid-amt').value = ''; $('ci-chem-acid-unit').value = 'fl oz';
@@ -1279,6 +1326,14 @@ function openCheckin(customer, routePayload){
         if(box && doneMap[s]) box.checked = true;
       });
     });
+    // Phase 21: load this visit's saved chemicals + photos too, so
+    // re-opening shows what is actually saved and a later Save
+    // replaces with what is shown — never a blank wipe.
+    sb.from('visit_chemicals').select('chemical, amount, unit').eq('visit_id', vid).then(function(r){
+      if(!ci || ci.visitId !== vid) return;
+      fillChemicalFields(r.data || []);
+    });
+    loadSavedPhotos(vid);
   }
   window.scrollTo(0, 0);
 }
@@ -1293,6 +1348,9 @@ $('btn-checkin').addEventListener('click', function(){
     btn.disabled = false; btn.textContent = 'Check In';
     refreshCiChrome();
     showOk('ci-ok', 'Checked in at ' + fmtTime(info.startedAt) + '. Add any details below — or just Check Out when you leave.');
+  }).catch(function(){
+    btn.disabled = false; btn.textContent = 'Check In';
+    showErr('ci-err','Could not check in — nothing was saved. Check your signal and tap Check In again.');
   });
 });
 
@@ -1318,6 +1376,7 @@ $('ci-photos').addEventListener('change', function(){
     compressImage(f).then(function(blob){
       ci.photos.push(blob);
       var img = document.createElement('img');
+      img.className = 'ci-new-photo';
       img.src = URL.createObjectURL(blob);
       $('ci-photoprev').appendChild(img);
     });
@@ -1331,6 +1390,64 @@ function dataURLToBlob(d){
   return fetch(d).then(function(r){ return r.blob(); });
 }
 
+// Phase 21: prefill the chemical form from saved visit_chemicals rows.
+// Known chemicals fill their own fields; the first other chemical uses
+// the custom row, and any further others are kept in ci.extraChemicals
+// and re-emitted by collectChemicals() so they are never dropped.
+function fillChemicalFields(rows){
+  var customUsed = false;
+  var extras = [];
+  (rows || []).forEach(function(row){
+    var amt = row.amount != null ? row.amount : '';
+    var unit = row.unit || 'fl oz';
+    if(row.chemical === 'Acid'){ $('ci-chem-acid-amt').value = amt; if(row.unit) $('ci-chem-acid-unit').value = unit; }
+    else if(row.chemical === 'Chlorine'){ $('ci-chem-chlorine-amt').value = amt; if(row.unit) $('ci-chem-chlorine-unit').value = unit; }
+    else if(row.chemical === 'Alkalinity increaser'){ $('ci-chem-alk-amt').value = amt; if(row.unit) $('ci-chem-alk-unit').value = unit; }
+    else if(!customUsed){
+      customUsed = true;
+      $('ci-chem-custom-name').value = row.chemical || '';
+      $('ci-chem-custom-amt').value = amt;
+      if(row.unit) $('ci-chem-custom-unit').value = unit;
+    } else extras.push({ name: row.chemical, amount: parseFloat(row.amount), unit: unit });
+  });
+  if(ci) ci.extraChemicals = extras;
+}
+function renderSavedPhotos(){
+  var wrap = $('ci-savedphotos');
+  if(!wrap) return;
+  wrap.innerHTML = '';
+  (ci ? ci.savedPhotos : []).forEach(function(row, idx){
+    var cell = document.createElement('span');
+    cell.style.cssText = 'position:relative;display:inline-block';
+    var img = document.createElement('img');
+    img.alt = 'Saved visit photo';
+    if(row._url) img.src = row._url;
+    var rm = document.createElement('button');
+    rm.type = 'button'; rm.className = 'ghost small'; rm.textContent = 'Remove';
+    rm.setAttribute('data-rm-saved', String(idx));
+    rm.addEventListener('click', function(){
+      if(!ci) return;
+      var gone = ci.savedPhotos.splice(idx, 1)[0];
+      if(gone) ci.removedPhotos.push(gone);
+      renderSavedPhotos();
+    });
+    cell.appendChild(img); cell.appendChild(rm);
+    wrap.appendChild(cell);
+  });
+}
+function loadSavedPhotos(visitId){
+  return sb.from('visit_photos').select('id, storage_path').eq('visit_id', visitId).then(function(r){
+    if(!ci || ci.visitId !== visitId) return;
+    ci.savedPhotos = (r.data || []).slice();
+    renderSavedPhotos();
+    ci.savedPhotos.forEach(function(row){
+      sb.storage.from('visit-photos').createSignedUrl(row.storage_path, 3600).then(function(sg){
+        if(!ci || ci.visitId !== visitId) return;
+        if(sg && sg.data && sg.data.signedUrl){ row._url = sg.data.signedUrl; renderSavedPhotos(); }
+      });
+    });
+  });
+}
 function collectChemicals(){
   var out = [];
   [['Acid', 'ci-chem-acid'], ['Chlorine', 'ci-chem-chlorine'], ['Alkalinity increaser', 'ci-chem-alk']].forEach(function(row){
@@ -1341,6 +1458,13 @@ function collectChemicals(){
   var customAmt = num('ci-chem-custom-amt');
   if(customName && customAmt !== null && customAmt > 0){
     out.push({ name: customName, amount: customAmt, unit: $('ci-chem-custom-unit').value });
+  }
+  // Phase 21: chemicals loaded from the saved visit that have no form
+  // field of their own ride along unchanged.
+  if(ci && ci.extraChemicals){
+    ci.extraChemicals.forEach(function(x){
+      if(x && x.name && x.amount > 0 && !out.some(function(o){ return o.name === x.name; })) out.push(x);
+    });
   }
   return out;
 }
@@ -1360,7 +1484,8 @@ function collectDetails(){
   };
 }
 
-function saveDetailsOnline(visitId, details, photoBlobs){
+function saveDetailsOnline(visitId, details, photoBlobs, removedPhotos){
+  removedPhotos = removedPhotos || details.removedPhotos || [];
   return sb.from('visits').update(details.fields).eq('id', visitId).then(function(r){
     if(r.error) throw r.error;
     return sb.from('visit_checklist').delete().eq('visit_id', visitId);
@@ -1389,6 +1514,17 @@ function saveDetailsOnline(visitId, details, photoBlobs){
         });
       });
     }
+    // Phase 21: photos the tech removed in the visit view are deleted
+    // (row + file) as part of the same save, so what is shown is what
+    // stays saved.
+    removedPhotos.forEach(function(row){
+      chain = chain.then(function(){
+        return sb.from('visit_photos').delete().eq('id', row.id)
+          .then(function(rr){ if(rr && rr.error) throw rr.error; });
+      }).then(function(){
+        return sb.storage.from('visit-photos').remove([row.storage_path]);
+      }).then(function(){ /* a missing file must not fail the save */ });
+    });
     photoBlobs.forEach(function(blob, i){
       chain = chain.then(function(){
         var path = me.business_id + '/' + visitId + '/' + Date.now() + '-' + i + '.jpg';
@@ -1433,31 +1569,54 @@ function submitVisitOnline(payload, photoBlobs){
 $('btn-save-details').addEventListener('click', function(){
   if(!ci || !ci.visitId) return;
   showErr('ci-err',''); showOk('ci-ok','');
-  var details = collectDetails();
-  var blobs = ci.photos.slice();
   var visitId = ci.visitId;
-  var clearPhotos = function(){ ci.photos = []; $('ci-photoprev').innerHTML = ''; $('ci-photos').value = ''; };
+  var btn = $('btn-save-details');
+  var restore = guardBtn(btn);
+  flushVisitDetails(visitId).then(function(how){
+    if(restore) restore();
+    showOk('ci-ok', how === 'queued' ? 'Saved on this phone — will sync when you have signal.' : 'Details saved.');
+  }).catch(function(){
+    if(restore) restore();
+    showErr('ci-err','Could not save these details — they are still on this screen. Check your signal and tap Save details again.');
+  });
+});
+function queueDetails(visitId, details, photoBlobs, removedPhotos){
+  return Promise.all(photoBlobs.map(blobToDataURL)).then(function(urls){
+    return queueAdd({ type: 'details', visitId: visitId, fields: details.fields, checklist: details.checklist, chemicals: details.chemicals || [], photoDataUrls: urls, removedPhotos: (removedPhotos || details.removedPhotos || []).map(function(r){ return { id: r.id, storage_path: r.storage_path }; }), queuedAt: Date.now() });
+  }).then(updateQueueBar);
+}
+// Phase 21: one shared flush for the visit view's current details.
+// Used by Save Details AND by Check Out (which must never close a
+// visit over unsaved form data). Resolves 'online' or 'queued';
+// REJECTS only when both the live save and the on-phone queue fail,
+// so the caller can warn instead of silently losing the details.
+function flushVisitDetails(visitId){
+  var details = collectDetails();
+  var blobs = ci ? ci.photos.slice() : [];
+  var removed = ci ? ci.removedPhotos.slice() : [];
+  var after = function(){
+    if(ci && ci.visitId === visitId){
+      ci.photos = []; ci.removedPhotos = [];
+      var f = $('ci-photos'); if(f) f.value = '';
+      Array.prototype.forEach.call(document.querySelectorAll('.ci-new-photo'), function(el){ el.remove(); });
+      if(navigator.onLine) loadSavedPhotos(visitId);
+    }
+  };
   if(navigator.onLine){
-    saveDetailsOnline(visitId, details, blobs).then(function(){
-      clearPhotos();
-      showOk('ci-ok','Details saved.');
-    }).catch(function(){
-      queueDetails(visitId, details, blobs).then(function(){
-        clearPhotos();
-        showOk('ci-ok','Saved on this phone — will sync when you have signal.');
-      });
-    });
-  } else {
-    queueDetails(visitId, details, blobs).then(function(){
-      clearPhotos();
-      showOk('ci-ok','Saved on this phone — will sync when you have signal.');
+    return saveDetailsOnline(visitId, details, blobs, removed).then(function(){
+      after(); return 'online';
+    }, function(){
+      return queueDetails(visitId, details, blobs, removed).then(function(){ after(); return 'queued'; });
     });
   }
-});
-function queueDetails(visitId, details, photoBlobs){
-  return Promise.all(photoBlobs.map(blobToDataURL)).then(function(urls){
-    return queueAdd({ type: 'details', visitId: visitId, fields: details.fields, checklist: details.checklist, chemicals: details.chemicals || [], photoDataUrls: urls, queuedAt: Date.now() });
-  }).then(updateQueueBar);
+  return queueDetails(visitId, details, blobs, removed).then(function(){ after(); return 'queued'; });
+}
+// Flush only when the check-in view is open (or holds unsaved edits)
+// for exactly this visit — route-card check-out uses this so a visit
+// being edited in the check-in view is never closed over its edits.
+function flushCiDetailsIfOpen(visitId){
+  if(ci && ci.visitId && ci.visitId === visitId) return flushVisitDetails(visitId);
+  return Promise.resolve('none');
 }
 $('btn-checkout').addEventListener('click', function(){
   if(!ci || !ci.visitId) return;
@@ -1465,9 +1624,18 @@ $('btn-checkout').addEventListener('click', function(){
   var info = { visitId: ci.visitId, startedAt: ci.startedAt.toISOString() };
   var btn = $('btn-checkout');
   btn.disabled = true; btn.textContent = 'Checking out…';
-  doCheckoutFor(cust, info).then(function(){
+  // Phase 21: flush the details shown in this view FIRST — Check Out
+  // must never silently discard unsaved chemistry / checklist /
+  // chemicals / photos / notes. If the flush cannot even queue, warn
+  // and stay here instead of closing the visit over the data.
+  flushVisitDetails(info.visitId).then(function(){
+    return doCheckoutFor(cust, info);
+  }).then(function(){
     ci = null;
     showTab('route');
+  }).catch(function(){
+    btn.disabled = false; btn.textContent = 'Check Out';
+    showErr('ci-err','Could not check out — your details are still on this screen. Check your signal and tap Check Out again.');
   });
 });
 function updateQueueBar(){
@@ -1493,7 +1661,7 @@ function flushQueue(){
           });
         } else if(item.type === 'details'){
           op = Promise.all((item.photoDataUrls || []).map(dataURLToBlob)).then(function(blobs){
-            return saveDetailsOnline(item.visitId, { fields: item.fields, checklist: item.checklist, chemicals: item.chemicals || [] }, blobs);
+            return saveDetailsOnline(item.visitId, { fields: item.fields, checklist: item.checklist, chemicals: item.chemicals || [] }, blobs, item.removedPhotos || []);
           });
         } else if(item.type === 'checkout'){
           op = sb.from('visits').update(item.patch).eq('id', item.visitId).then(function(r){
@@ -1695,6 +1863,10 @@ function resetCustomerForm(){
   editingCustomerId = null;
   $('cust-form-title').textContent = 'Add customer';
   ['cf-name','cf-address','cf-phone','cf-email'].forEach(function(id){ $(id).value = ''; });
+  // Phase 21: never inherit the previous customer's service day or
+  // technician — a fresh form starts on the default day, unassigned.
+  $('cf-day').value = 'Thursday';
+  $('cf-tech').value = '';
   var d = (business && business.settings && business.settings.defaults) || {};
   $('cf-phmin').value = d.ph_min != null ? d.ph_min : 7.2;
   $('cf-phmax').value = d.ph_max != null ? d.ph_max : 7.8;
@@ -1708,6 +1880,7 @@ function resetCustomerForm(){
 }
 $('btn-cust-cancel').addEventListener('click', resetCustomerForm);
 $('btn-cust-save').addEventListener('click', function(){
+  var custSaveBtn = $('btn-cust-save');
   showErr('cust-err','');
   var row = {
     business_id: me.business_id,
@@ -1727,9 +1900,11 @@ $('btn-cust-save').addEventListener('click', function(){
     notify_alert_email: $('cf-notify-alerts').checked
   };
   if(!row.name){ showErr('cust-err','Name is required.'); return; }
+  var restoreCust = guardBtn(custSaveBtn);
+  if(!restoreCust) return;
   var finishSave = function(r){
-    if(r.error){ showErr('cust-err', r.error.message); return; }
-    var done = function(){ resetCustomerForm(); renderDirectory(); renderRoute(); };
+    if(r.error){ restoreCust(); showErr('cust-err', r.error.message); return; }
+    var done = function(){ restoreCust(); resetCustomerForm(); renderDirectory(); renderRoute(); };
     if(!editingCustomerId && r.data){
       sb.from('bodies_of_water').insert({ business_id: me.business_id, customer_id: r.data.id, name: 'Main Pool' }).then(done);
     } else done();
@@ -1772,7 +1947,10 @@ function renderTeam(){
       var inv = r.data || [];
       $('inv-pending').innerHTML = inv.length
         ? '<p class="muted" style="margin-top:12px">Waiting to join:</p>' + inv.map(function(i){
-            return '<div class="muted">• ' + esc(i.email) + ' (' + esc(i.role) + ') — Pending</div>';
+            var emailLine = i.emailed_at
+              ? 'Email sent ' + new Date(i.emailed_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+              : 'No email sent yet — share the sign-up link with them directly';
+            return '<div class="muted">• ' + esc(i.email) + ' (' + esc(i.role) + ') — Pending · ' + esc(emailLine) + '</div>';
           }).join('')
         : '';
     });
@@ -1785,7 +1963,7 @@ $('btn-invite').addEventListener('click', function(){
   sb.from('invites').insert({ business_id: me.business_id, email: email, role: 'tech' }).select().single().then(function(r){
     if(r.error){ showErr('inv-err', r.error.message); return; }
     $('inv-email').value = '';
-    showOk('inv-ok','Invite saved for ' + email + '. We email them an invitation; if they already have an account it also waits in their Team tab.');
+    showOk('inv-ok','Invite saved for ' + email + '. Share the app link with them directly so they can sign up with this email — an invitation email only goes out if email is set up. If they already have an account, the invite also waits in their Team tab.');
     if(r.data && r.data.id) notifyInviteEmail(r.data.id);
     renderTeam();
   });
@@ -1961,12 +2139,12 @@ $('btn-step-add').addEventListener('click', function(){
   drawSteps(me.role === 'owner');
 });
 $('btn-steps-save').addEventListener('click', function(){
-  showOk('steps-ok','');
+  showOk('steps-ok',''); showErr('steps-err','');
   var save = template
     ? sb.from('checklist_templates').update({ steps: editSteps }).eq('id', template.id)
     : sb.from('checklist_templates').insert({ business_id: me.business_id, name: 'Standard Visit', steps: editSteps });
   save.then(function(r){
-    if(r.error){ return; }
+    if(r.error){ showErr('steps-err','Could not save the checklist: ' + r.error.message); return; }
     loadTemplate().then(function(){ showOk('steps-ok','Checklist saved.'); });
   });
 });
@@ -2139,10 +2317,11 @@ function applyQuotePlan(q){
     service_quote_id: q.id
   };
   return sb.from('customers').update(patch).eq('id', q.customer_id).then(function(r){
-    if(r.error) return;
+    if(r.error){ showErr('quotes-err', 'The quote saved, but its service plan could not be put on the customer\'s route: ' + r.error.message); return r; }
     var c = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
     if(c) Object.assign(c, patch);
     showOk('quotes-ok', planAppliedLine(q));
+    return r;
   });
 }
 // Un-approving / declining / deleting the applied quote clears
@@ -2152,9 +2331,10 @@ function applyQuotePlan(q){
 function clearQuotePlan(q){
   var patch = { service_quote_id: null, service_frequency: null, service_start: null, service_end: null };
   return sb.from('customers').update(patch).eq('id', q.customer_id).eq('service_quote_id', q.id).then(function(r){
-    if(r.error) return;
+    if(r.error){ showErr('quotes-err', 'The service plan could not be cleared from the customer\'s route: ' + r.error.message); return r; }
     var c = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
     if(c && c.service_quote_id === q.id) Object.assign(c, patch);
+    return r;
   });
 }
 $('btn-quote-cancel').addEventListener('click', function(){ resetQuoteForm(); });
@@ -2162,7 +2342,7 @@ function resetQuoteForm(){
   editingQuoteId = null; editingQuote = null;
   $('quote-form-title').textContent = 'New quote';
   $('qf-title').value = ''; $('qf-details').value = ''; $('qf-amount').value = '';
-  $('qf-tech').value = ''; $('qf-day').value = 'Thursday'; $('qf-freq').value = 'weekly';
+  $('qf-tech').value = ''; $('qf-day').value = ''; $('qf-freq').value = 'weekly';
   $('qf-start').value = dateKey(); $('qf-end').value = '';
   $('btn-quote-cancel').classList.add('hidden');
   showErr('qf-err', '');
@@ -2175,7 +2355,7 @@ function fillQuoteForm(q){
   $('qf-amount').value = q.amount != null ? q.amount : '';
   $('qf-details').value = q.details || '';
   $('qf-tech').value = q.technician_id || '';
-  $('qf-day').value = q.service_day || 'Thursday';
+  $('qf-day').value = q.service_day || '';
   $('qf-freq').value = q.frequency || 'weekly';
   $('qf-start').value = q.service_start || '';
   $('qf-end').value = q.service_end || '';
@@ -2259,7 +2439,7 @@ function drawQuotesList(){
   Array.prototype.forEach.call(listEl.querySelectorAll('[data-qact]'), function(btn){
     btn.addEventListener('click', function(){
       var q = list.filter(function(x){ return x.id === btn.getAttribute('data-q'); })[0];
-      if(q) quoteAction(q, btn.getAttribute('data-qact'));
+      if(q) quoteAction(q, btn.getAttribute('data-qact'), btn);
     });
   });
 }
@@ -2274,41 +2454,57 @@ function renderQuotes(){
 $('quotes-search').addEventListener('input', drawQuotesList);
 $('quotes-status-filter').addEventListener('change', drawQuotesList);
 $('quotes-tech-filter').addEventListener('change', drawQuotesList);
-function quoteAction(q, act){
-  showOk('quotes-ok', '');
+function quoteAction(q, act, btn){
+  showOk('quotes-ok', ''); showErr('quotes-err', '');
   if(act === 'edit'){ fillQuoteForm(q); return; }
-  if(act === 'send'){ sb.from('quotes').update({ status: 'sent' }).eq('id', q.id).then(renderQuotes); return; }
+  // Phase 21: surface failures instead of silently re-rendering.
+  var done = function(r){
+    if(r && r.error){ showErr('quotes-err', 'That did not save: ' + r.error.message); return; }
+    renderQuotes();
+  };
+  if(act === 'send'){ sb.from('quotes').update({ status: 'sent' }).eq('id', q.id).then(done); return; }
   if(act === 'decline'){
-    sb.from('quotes').update({ status: 'declined' }).eq('id', q.id).then(function(){
+    sb.from('quotes').update({ status: 'declined' }).eq('id', q.id).then(function(r){
+      if(r.error){ done(r); return; }
       if(q.status === 'approved' && isPlanQuote(q)) clearQuotePlan(q).then(renderQuotes);
       else renderQuotes();
     });
     return;
   }
   if(act === 'unapprove'){
-    sb.from('quotes').update({ status: 'draft' }).eq('id', q.id).then(function(){
+    sb.from('quotes').update({ status: 'draft' }).eq('id', q.id).then(function(r){
+      if(r.error){ done(r); return; }
       if(isPlanQuote(q)) clearQuotePlan(q).then(renderQuotes);
       else renderQuotes();
     });
     return;
   }
   if(act === 'del'){
+    if(!window.confirm('Delete this quote? This cannot be undone.')) return;
     if(q.status === 'approved' && isPlanQuote(q)){
-      clearQuotePlan(q).then(function(){ sb.from('quotes').delete().eq('id', q.id).then(renderQuotes); });
+      clearQuotePlan(q).then(function(){ sb.from('quotes').delete().eq('id', q.id).then(done); });
     } else {
-      sb.from('quotes').delete().eq('id', q.id).then(renderQuotes);
+      sb.from('quotes').delete().eq('id', q.id).then(done);
     }
     return;
   }
   if(act === 'approve'){
+    var restore = btn ? guardBtn(btn) : null;
     var cust = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
+    // Phase 21: the created job gets a real date — the plan's start
+    // date when there is one, otherwise today — so it shows in Jobs
+    // today / Routes instead of sitting dateless.
+    var jobDate = (isPlanQuote(q) && q.service_start) ? q.service_start : dateKey();
     sb.from('jobs').insert({
       business_id: me.business_id, customer_id: q.customer_id, quote_id: q.id,
       title: q.title, details: q.details, amount: q.amount,
-      technician_id: q.technician_id || (cust ? (cust.technician_id || null) : null), status: 'scheduled'
+      technician_id: q.technician_id || (cust ? (cust.technician_id || null) : null), status: 'scheduled',
+      scheduled_date: jobDate
     }).then(function(r){
-      if(r.error) return;
-      sb.from('quotes').update({ status: 'approved' }).eq('id', q.id).then(function(){
+      if(r.error){ if(restore) restore(); showErr('quotes-err', 'The job could not be created: ' + r.error.message); return; }
+      sb.from('quotes').update({ status: 'approved' }).eq('id', q.id).then(function(r2){
+        if(restore) restore();
+        if(r2.error){ showErr('quotes-err', 'The job was created, but the quote could not be marked approved: ' + r2.error.message); renderQuotes(); return; }
         // Phase 17/18: approval activates the quote's service
         // plan when it has one (technician + service day).
         if(isPlanQuote(q)) applyQuotePlan(q).then(renderQuotes);
@@ -2318,7 +2514,8 @@ function quoteAction(q, act){
   }
 }
 $('btn-quote-save').addEventListener('click', function(){
-  showErr('qf-err',''); showOk('quotes-ok','');
+  var quoteSaveBtn = $('btn-quote-save');
+  showErr('qf-err',''); showOk('quotes-ok',''); showErr('quotes-err','');
   var title = $('qf-title').value.trim();
   if(!$('qf-customer').value){ showErr('qf-err','Add a customer first.'); return; }
   if(!title){ showErr('qf-err','Title is required.'); return; }
@@ -2333,12 +2530,14 @@ $('btn-quote-save').addEventListener('click', function(){
   if(isPlanQuote(row) && row.service_start && row.service_end && row.service_end < row.service_start){
     showErr('qf-err','The end date is before the start date.'); return;
   }
+  var restoreQuote = guardBtn(quoteSaveBtn);
+  if(!restoreQuote) return;
   if(editingQuoteId){
     var prev = editingQuote;
     sb.from('quotes').update(row).eq('id', editingQuoteId).select().single().then(function(r){
-      if(r.error){ showErr('qf-err', r.error.message); return; }
+      if(r.error){ restoreQuote(); showErr('qf-err', r.error.message); return; }
       var saved = r.data;
-      var finish = function(){ resetQuoteForm(); renderQuotes(); };
+      var finish = function(){ restoreQuote(); resetQuoteForm(); renderQuotes(); };
       // A quote moved to a different customer while approved
       // leaves its plan behind on the old pool — clear that
       // first, then apply (or clear) on the new one.
@@ -2353,6 +2552,7 @@ $('btn-quote-save').addEventListener('click', function(){
     return;
   }
   sb.from('quotes').insert(Object.assign({ status: 'draft' }, row)).then(function(r){
+    restoreQuote();
     if(r.error){ showErr('qf-err', r.error.message); return; }
     resetQuoteForm();
     renderQuotes();
@@ -2367,6 +2567,7 @@ function jobButtons(j, invoiceJobIds){
   if(j.status === 'in_progress' && mine) acts += '<button class="ghost small" data-jact="complete" data-j="' + j.id + '">Complete</button>';
   if(j.status === 'completed' && me.role === 'owner' && parseFloat(j.amount) > 0 && invoiceJobIds && !invoiceJobIds[j.id]) acts += '<button class="ghost small" data-jact="invoice" data-j="' + j.id + '">Create invoice</button>';
   if((j.status === 'scheduled' || j.status === 'in_progress') && me.role === 'owner') acts += '<button class="ghost small" data-jact="cancel" data-j="' + j.id + '">Cancel</button>';
+  if(me.role === 'owner') acts += '<button class="ghost small" data-jact="edit" data-j="' + j.id + '">Edit</button>';
   if(me.role === 'owner') acts += '<button class="ghost small" data-jact="del" data-j="' + j.id + '">Delete</button>';
   return acts;
 }
@@ -2386,15 +2587,49 @@ function wireJobButtons(scopeEl, list, invoiceJobIds, after){
     });
   });
 }
+function fillJobForm(j){
+  editingJobId = j.id;
+  $('job-form-title').textContent = 'Edit job';
+  $('jf-customer').value = j.customer_id;
+  $('jf-title').value = j.title || '';
+  $('jf-type').value = j.service_type || '';
+  $('jf-amount').value = j.amount != null ? j.amount : '';
+  $('jf-date').value = j.scheduled_date || '';
+  $('jf-tech').value = j.technician_id || '';
+  $('jf-details').value = j.details || '';
+  $('btn-job-cancel').classList.remove('hidden');
+  showErr('jf-err', '');
+  $('job-form-card').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+function resetJobForm(){
+  editingJobId = null;
+  $('job-form-title').textContent = 'New job';
+  $('jf-title').value = ''; $('jf-details').value = ''; $('jf-amount').value = ''; $('jf-type').value = '';
+  $('jf-date').value = ''; $('jf-tech').value = '';
+  $('btn-job-cancel').classList.add('hidden');
+  showErr('jf-err', '');
+}
+$('btn-job-cancel').addEventListener('click', function(){ resetJobForm(); });
 function jobAction(j, act){
-  if(act === 'start') return sb.from('jobs').update({ status: 'in_progress' }).eq('id', j.id);
-  if(act === 'cancel') return sb.from('jobs').update({ status: 'cancelled' }).eq('id', j.id);
-  if(act === 'del') return sb.from('jobs').delete().eq('id', j.id);
-  if(act === 'invoice'){
-    return sb.from('invoices').insert({ business_id: me.business_id, customer_id: j.customer_id, job_id: j.id, title: j.title, amount: j.amount, status: 'unpaid' });
+  if(act === 'edit'){ fillJobForm(j); return Promise.resolve(); }
+  var p;
+  if(act === 'start') p = sb.from('jobs').update({ status: 'in_progress' }).eq('id', j.id);
+  else if(act === 'cancel') p = sb.from('jobs').update({ status: 'cancelled' }).eq('id', j.id);
+  else if(act === 'del'){
+    if(!window.confirm('Delete this job? This cannot be undone.')) return Promise.resolve();
+    p = sb.from('jobs').delete().eq('id', j.id);
   }
-  if(act === 'complete') return completeJob(j.id);
-  return Promise.resolve();
+  else if(act === 'invoice'){
+    p = sb.from('invoices').insert({ business_id: me.business_id, customer_id: j.customer_id, job_id: j.id, title: j.title, amount: j.amount, status: 'unpaid' });
+  }
+  else if(act === 'complete') p = completeJob(j.id);
+  else return Promise.resolve();
+  // Phase 21: a failed job action says so instead of silently
+  // re-rendering as if it worked.
+  return Promise.resolve(p).then(function(r){
+    if(r && r.error) showErr('jf-err', 'That did not save: ' + r.error.message);
+    return r;
+  });
 }
 function completeJob(id){
   return sb.from('jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id', id).select().single().then(function(r){
@@ -2432,14 +2667,23 @@ $('btn-job-save').addEventListener('click', function(){
   var title = $('jf-title').value.trim();
   if(!$('jf-customer').value){ showErr('jf-err','Add a customer first.'); return; }
   if(!title){ showErr('jf-err','Title is required.'); return; }
-  sb.from('jobs').insert({
-    business_id: me.business_id, customer_id: $('jf-customer').value, title: title,
+  var restoreJob = guardBtn($('btn-job-save'));
+  if(!restoreJob) return;
+  // Phase 21: editing updates the same job row — its quote link
+  // (quote_id) is not in the payload, so it is preserved.
+  var payload = {
+    customer_id: $('jf-customer').value, title: title,
     details: $('jf-details').value.trim() || null, service_type: $('jf-type').value.trim() || null,
     amount: numOr('jf-amount', 0), scheduled_date: $('jf-date').value || null,
-    technician_id: $('jf-tech').value || null, status: 'scheduled'
-  }).then(function(r){
+    technician_id: $('jf-tech').value || null
+  };
+  var req = editingJobId
+    ? sb.from('jobs').update(payload).eq('id', editingJobId)
+    : sb.from('jobs').insert(Object.assign({ business_id: me.business_id, status: 'scheduled' }, payload));
+  req.then(function(r){
+    restoreJob();
     if(r.error){ showErr('jf-err', r.error.message); return; }
-    $('jf-title').value = ''; $('jf-details').value = ''; $('jf-amount').value = ''; $('jf-type').value = '';
+    resetJobForm();
     renderJobs();
   });
 });
@@ -2483,9 +2727,13 @@ function renderInvoices(){
         var inv = list.filter(function(x){ return x.id === btn.getAttribute('data-i'); })[0];
         if(!inv) return;
         var act = btn.getAttribute('data-iact');
-        if(act === 'paid') sb.from('invoices').update({ status: 'paid', paid_at: new Date().toISOString() }).eq('id', inv.id).then(renderInvoices);
-        if(act === 'void') sb.from('invoices').update({ status: 'void' }).eq('id', inv.id).then(renderInvoices);
-        if(act === 'del') sb.from('invoices').delete().eq('id', inv.id).then(renderInvoices);
+        var invDone = function(r){
+          if(r && r.error){ showErr('inf-err', 'That did not save: ' + r.error.message); return; }
+          renderInvoices();
+        };
+        if(act === 'paid') sb.from('invoices').update({ status: 'paid', paid_at: new Date().toISOString() }).eq('id', inv.id).then(invDone);
+        if(act === 'void'){ if(window.confirm('Void this invoice? This cannot be undone.')) sb.from('invoices').update({ status: 'void' }).eq('id', inv.id).then(invDone); }
+        if(act === 'del'){ if(window.confirm('Delete this invoice? This cannot be undone.')) sb.from('invoices').delete().eq('id', inv.id).then(invDone); }
       });
     });
   });
@@ -2495,10 +2743,13 @@ $('btn-invoice-save').addEventListener('click', function(){
   var title = $('inf-title').value.trim();
   if(!$('inf-customer').value){ showErr('inf-err','Add a customer first.'); return; }
   if(!title){ showErr('inf-err','Title is required.'); return; }
+  var restoreInv = guardBtn($('btn-invoice-save'));
+  if(!restoreInv) return;
   sb.from('invoices').insert({
     business_id: me.business_id, customer_id: $('inf-customer').value, title: title,
     amount: numOr('inf-amount', 0), status: 'unpaid'
   }).then(function(r){
+    restoreInv();
     if(r.error){ showErr('inf-err', r.error.message); return; }
     $('inf-title').value = ''; $('inf-amount').value = '';
     renderInvoices();
@@ -2523,6 +2774,8 @@ $('btn-equip-save').addEventListener('click', function(){
   var name = $('ef-name').value.trim();
   if(!$('ef-customer').value){ showErr('ef-err','Add a customer first.'); return; }
   if(!name){ showErr('ef-err','Name is required.'); return; }
+  var restoreEquip = guardBtn($('btn-equip-save'));
+  if(!restoreEquip) return;
   var row = {
     business_id: me.business_id, customer_id: $('ef-customer').value, name: name,
     kind: $('ef-kind').value.trim() || null,
@@ -2532,20 +2785,25 @@ $('btn-equip-save').addEventListener('click', function(){
     notes: $('ef-notes').value.trim() || null
   };
   sb.from('equipment').insert(row).select().single().then(function(r){
-    if(r.error){ showErr('ef-err', r.error.message); return; }
+    if(r.error){ restoreEquip(); showErr('ef-err', r.error.message); return; }
     var saved = r.data;
-    var finish = function(){
+    var finish = function(photoFailed){
+      restoreEquip();
       $('ef-name').value = ''; $('ef-kind').value = ''; $('ef-notes').value = ''; $('ef-photo').value = '';
       $('ef-photoprev').innerHTML = ''; equipPhotoBlob = null;
       renderEquipment();
+      // Phase 21: never let a failed photo upload look like a clean save.
+      if(photoFailed) showErr('ef-err', 'Saved, but the photo didn\'t upload — edit the equipment to try the photo again.');
     };
     if(equipPhotoBlob){
       var path = me.business_id + '/equipment/' + saved.id + '.jpg';
       sb.storage.from('visit-photos').upload(path, equipPhotoBlob, { contentType: 'image/jpeg' }).then(function(up){
-        if(up.error){ finish(); return; }
-        sb.from('equipment').update({ photo_path: path }).eq('id', saved.id).then(finish);
+        if(up.error){ finish(true); return; }
+        sb.from('equipment').update({ photo_path: path }).eq('id', saved.id).then(function(ur){
+          finish(!!(ur && ur.error));
+        });
       });
-    } else finish();
+    } else finish(false);
   });
 });
 function renderEquipment(){
@@ -2585,7 +2843,7 @@ function renderEquipment(){
         if(!eq) return;
         var act = btn.getAttribute('data-eact');
         if(act === 'serviced') sb.from('equipment').update({ last_serviced_on: dateKey() }).eq('id', eq.id).then(renderEquipment);
-        if(act === 'del') sb.from('equipment').delete().eq('id', eq.id).then(renderEquipment);
+        if(act === 'del'){ if(window.confirm('Delete this equipment? This cannot be undone.')) sb.from('equipment').delete().eq('id', eq.id).then(renderEquipment); }
         if(act === 'cleanjob'){
           sb.from('jobs').insert({
             business_id: me.business_id, customer_id: eq.customer_id, title: 'Clean ' + eq.name,
@@ -2603,14 +2861,20 @@ function renderReports(){
   var weekStart = new Date(); weekStart.setDate(weekStart.getDate() - ((weekStart.getDay() + 6) % 7)); weekStart.setHours(0, 0, 0, 0);
   var bounds = dayBoundsISO();
   Promise.all([
-    sb.from('visits').select('id, tech_id').eq('business_id', me.business_id).gte('started_at', weekStart.toISOString()),
-    sb.from('visits').select('id').eq('business_id', me.business_id).gte('started_at', bounds.start).lt('started_at', bounds.end),
+    sb.from('visits').select('id, tech_id').eq('business_id', me.business_id).gte('started_at', weekStart.toISOString()).not('finished_at', 'is', null),
+    sb.from('visits').select('id').eq('business_id', me.business_id).gte('started_at', bounds.start).lt('started_at', bounds.end).not('finished_at', 'is', null),
     sb.from('customers').select('id').eq('business_id', me.business_id).eq('active', true),
     sb.from('equipment').select('*').eq('business_id', me.business_id),
     sb.from('invoices').select('amount, status').eq('business_id', me.business_id),
     sb.from('quotes').select('id').eq('business_id', me.business_id).eq('status', 'sent'),
     sb.from('jobs').select('id').eq('business_id', me.business_id).eq('scheduled_date', dateKey()).in('status', ['scheduled','in_progress'])
   ]).then(function(res){
+    // Phase 21: any failed query means the tiles would be made-up
+    // zeros — say so instead of rendering them.
+    if(res.some(function(r){ return !r || r.error; })){
+      $('reports-wrap').innerHTML = '<div class="card"><p class="muted">Couldn\'t load reports — check your connection and try again.</p></div>';
+      return;
+    }
     var weekVisits = (res[0] && res[0].data) || [];
     var todayVisits = (res[1] && res[1].data) || [];
     var custCount = ((res[2] && res[2].data) || []).length;
@@ -2637,7 +2901,7 @@ function renderReports(){
       '<div class="stat"><div class="n">' + custCount + '</div><div class="l">Active customers</div></div>' +
       '<div class="stat"><div class="n">' + jobsToday + '</div><div class="l">Jobs scheduled today</div></div>' +
       '<div class="stat"><div class="n">' + money(unpaidTotal) + '</div><div class="l">Unpaid invoices (' + unpaid.length + ')</div></div>' +
-      '<div class="stat"><div class="n">' + sentQuotes + '</div><div class="l">Quotes awaiting approval</div></div>' +
+      '<div class="stat"><div class="n">' + sentQuotes + '</div><div class="l">Quotes sent, awaiting approval</div></div>' +
       '<div class="stat"><div class="n">' + overdue.length + '</div><div class="l">Equipment overdue</div></div>' +
       '<div class="stat"><div class="n">' + dueSoon.length + '</div><div class="l">Equipment due within 7 days</div></div>' +
       '</div>' +
@@ -3040,7 +3304,7 @@ function renderLiveTiles(live){
 function fetchLive(c, refresh, done){
   var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
     'api=1&pool=' + encodeURIComponent(c.dashboard_token || '') + '&days=2' + (refresh ? '&refresh=1' : '');
-  fetch(url, { credentials: 'omit', redirect: 'follow' }).then(function(r){
+  fetchWithTimeout(url, { credentials: 'omit', redirect: 'follow' }, 45000).then(function(r){
     if(!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   }).then(function(live){ done(null, live); }, function(e){ done(e); });
@@ -3097,7 +3361,7 @@ $('btn-cd-refresh').addEventListener('click', function(){
   fetchLive(c, true, function(err, live){
     btn.disabled = false;
     if(detailCustomer !== c) return;
-    if(err || !live || live.error){ $('cd-live-status').textContent = 'Refresh failed — try again in a couple of minutes.'; return; }
+    if(err || !live || live.error){ $('cd-live-status').textContent = fetchTimedOut(err) ? 'Refresh timed out — try again in a couple of minutes.' : 'Refresh failed — try again in a couple of minutes.'; return; }
     if(!live.latest){ $('cd-live-status').textContent = 'No new reading — the probe hasn\u2019t reported yet.'; return; }
     renderLiveTiles(live);
     $('cd-live-status').textContent = 'Updated ' + liveWhen(live.latest.time);
@@ -3150,7 +3414,7 @@ $('btn-cd-pair-refresh').addEventListener('click', function(){
   fetchLive(c, true, function(err, live){
     if(flight !== pairRefreshFlight || detailCustomer !== c) return;
     btn.disabled = false;
-    if(err || !live || live.error){ status.textContent = 'Refresh failed — try again in a couple of minutes.'; return; }
+    if(err || !live || live.error){ status.textContent = fetchTimedOut(err) ? 'Refresh timed out — try again in a couple of minutes.' : 'Refresh failed — try again in a couple of minutes.'; return; }
     if(!live.latest){ status.textContent = 'No reading yet — the probe hasn\u2019t reported.'; return; }
     status.textContent = 'Live probe · ' + liveWhen(live.latest.time) + ' — pH ' + liveFmt(live.latest.ph, 2) + ', ORP ' + liveFmt(live.latest.orp, 0);
   });
@@ -3176,19 +3440,20 @@ function doseReasonText(reason){
     case 'probe_stuck': return 'The probe looks stuck, so dosing is blocked.';
     case 'no_dispenser': return 'No dispenser is paired to this pool.';
     case 'locked': return 'A dose was just started for this pool — wait a few minutes.';
+    case 'timeout': return 'Dosing timed out — it may or may not have started. Check this pool before re-dosing.';
     default: return 'Dosing didn\u2019t start — try again.';
   }
 }
 function doseCustomer(c, done){
   var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
     'api=1&pool=' + encodeURIComponent(c.dashboard_token || '') + '&dose=1';
-  fetch(url, { credentials: 'omit', redirect: 'follow' }).then(function(r){
+  fetchWithTimeout(url, { credentials: 'omit', redirect: 'follow' }, 45000).then(function(r){
     if(!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   }).then(function(res){
     if(res && res.dosed) done({ dosed: true });
     else done({ dosed: false, reason: (res && res.reason) || 'error' });
-  }, function(){ done({ dosed: false, reason: 'error' }); });
+  }, function(e){ done({ dosed: false, reason: fetchTimedOut(e) ? 'timeout' : 'error' }); });
 }
 function disarmDoseBtn(){
   var btn = $('btn-cd-dose');
@@ -3264,9 +3529,25 @@ function doseSelectedCustomers(){
   });
   return dosePanelCustomers.filter(function(c){ return picked[c.id]; });
 }
+var bulkDoseArmTimer = null;
+var bulkDoseArmedSig = '';
+function bulkDoseSig(list){ return list.map(function(c){ return c.id; }).join(','); }
+function disarmBulkDose(){
+  bulkDoseArmedSig = '';
+  if(bulkDoseArmTimer){ clearTimeout(bulkDoseArmTimer); bulkDoseArmTimer = null; }
+}
 function updateDoseCount(){
   var n = doseSelectedCustomers().length;
   var btn = $('btn-dose-selected');
+  // Phase 21: while the bulk-dose button is armed, its label is the
+  // confirmation prompt; if the selection changed since arming, the
+  // arm is stale and drops.
+  if(bulkDoseArmedSig && bulkDoseArmedSig !== bulkDoseSig(doseSelectedCustomers())) disarmBulkDose();
+  if(bulkDoseArmedSig){
+    btn.textContent = 'Tap again to dose ' + n + ' pool' + (n === 1 ? '' : 's');
+    btn.disabled = doseRunActive;
+    return;
+  }
   btn.textContent = 'Dose selected (' + n + ')';
   btn.disabled = doseRunActive || n === 0;
   var boxes = document.querySelectorAll('.dose-check');
@@ -3296,6 +3577,16 @@ $('btn-dose-selected').addEventListener('click', function(){
   if(doseRunActive) return;
   var list = doseSelectedCustomers();
   if(!list.length) return;
+  // Phase 21: same arm-tap confirmation as the single-pool dose
+  // button — the first tap arms (5s), only the second tap doses.
+  if(bulkDoseArmedSig !== bulkDoseSig(list)){
+    bulkDoseArmedSig = bulkDoseSig(list);
+    if(bulkDoseArmTimer) clearTimeout(bulkDoseArmTimer);
+    bulkDoseArmTimer = setTimeout(function(){ disarmBulkDose(); updateDoseCount(); }, 5000);
+    updateDoseCount();
+    return;
+  }
+  disarmBulkDose();
   doseRunActive = true;
   var btn = $('btn-dose-selected');
   btn.disabled = true;
@@ -3858,10 +4149,12 @@ function renderDefaults(){
   // themselves are disabled for anyone who is not the owner.
   ['sd-phmin','sd-phmax','sd-orpmin','sd-orpmax'].forEach(function(id){ $(id).disabled = me.role !== 'owner'; });
 }
+var SETTINGS_ERR_FOR_OK = { 'sd-ok': 'sd-err', 'types-ok': 'types-err', 'cov-ok': 'cov-view-err' };
 function saveSettings(patch, okId){
   var settings = Object.assign({}, (business && business.settings) || {}, patch);
   return sb.from('businesses').update({ settings: settings }).eq('id', me.business_id).then(function(r){
     if(!r.error){ business.settings = settings; if(okId) showOk(okId, 'Saved.'); }
+    else if(okId && SETTINGS_ERR_FOR_OK[okId]) showErr(SETTINGS_ERR_FOR_OK[okId], 'Could not save settings: ' + r.error.message);
     return r;
   });
 }
@@ -4032,11 +4325,12 @@ function computeCoverageCandidates(customer, serviceDate){
           });
         });
         return Promise.all(jobs).then(function(rows){
+          // Phase 21: a tech with no stops that day is AVAILABLE, not
+          // last — a null distance ranks as 0 (top tier), ties break
+          // by name.
+          var rankDist = function(row){ return row.distance_km === null ? 0 : row.distance_km; };
           rows.sort(function(a, b){
-            if(a.distance_km === null && b.distance_km === null) return profName(a.tech_id).localeCompare(profName(b.tech_id));
-            if(a.distance_km === null) return 1;
-            if(b.distance_km === null) return -1;
-            if(a.distance_km !== b.distance_km) return a.distance_km - b.distance_km;
+            if(rankDist(a) !== rankDist(b)) return rankDist(a) - rankDist(b);
             return profName(a.tech_id).localeCompare(profName(b.tech_id));
           });
           return rows.slice(0, 3).map(function(row, i){
