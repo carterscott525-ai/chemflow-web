@@ -481,13 +481,13 @@
       </div>
       <div class="card hidden" id="cd-devices-card">
         <h3>Devices</h3>
-        <p class="muted">Pair the devices installed at this pool. Enter the ID printed on the device — it must be a device registered to your business.</p>
+        <p class="muted">Add the devices installed at this pool with the code Genesis gave you when you bought them — enter the code below and it links to this pool. No other step is needed.</p>
         <div class="err" id="cd-pair-err"></div>
         <div class="ok" id="cd-pair-ok"></div>
         <label>Probe</label>
         <div class="muted" id="cd-probe-state"></div>
         <div class="stepitem">
-          <input id="cd-probe-id" type="text" placeholder="Probe device ID">
+          <input id="cd-probe-id" type="text" placeholder="Probe code">
           <button class="ghost small" id="btn-pair-probe">Pair</button>
           <button class="ghost small" id="btn-unpair-probe">Unpair</button>
           <button class="ghost small hidden" id="btn-cd-pair-refresh">Refresh probe data</button>
@@ -496,7 +496,7 @@
         <label>Dispenser</label>
         <div class="muted" id="cd-disp-state"></div>
         <div class="stepitem">
-          <input id="cd-disp-id" type="text" placeholder="Dispenser device ID">
+          <input id="cd-disp-id" type="text" placeholder="Dispenser code">
           <button class="ghost small" id="btn-pair-disp">Pair</button>
           <button class="ghost small" id="btn-unpair-disp">Unpair</button>
         </div>
@@ -631,18 +631,18 @@
       </div>
       <div class="card hidden" id="devices-card">
         <h3>My devices</h3>
-        <p class="muted">Devices registered to your business. Register a device when it is sold, then pair it to a customer from that customer's page.</p>
+        <p class="muted">Devices you bought from Genesis. Enter the code you were given at purchase to add a device to your business, then pair it to a customer from that customer's page — or enter the code right on the customer's page and skip this step.</p>
         <div id="dev-list"></div>
         <div class="err" id="dev-err"></div>
         <div class="ok" id="dev-ok"></div>
-        <label>Device ID (printed on the device)</label>
-        <input id="dev-id" type="text" placeholder="Device ID">
+        <label>Device code (given at purchase)</label>
+        <input id="dev-id" type="text" placeholder="Device code">
         <label>Type</label>
         <select id="dev-type">
           <option value="probe">Probe</option>
           <option value="dispenser">Dispenser</option>
         </select>
-        <button class="primary" id="btn-dev-add">Register device</button>
+        <button class="primary" id="btn-dev-add">Add device</button>
       </div>
       <div class="card owner-card">
         <h3>Coverage approvals</h3>

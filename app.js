@@ -3703,28 +3703,83 @@ function drawPairState(){
   $('btn-unpair-disp').classList.toggle('hidden', !d);
   drawPairRefresh();
 }
+/* ---------------- Phase 28: device codes (Genesis sale codes) -------
+   Carter sells a device kit and hands the buyer a code (the code that
+   comes with the device). The code is pre-registered on the platform
+   side to the BUYER's business (phase28.sql: public.device_codes —
+   one SQL insert per sale, no app change). The buyer — the business
+   OWNER, never a tech: adding a device is a permanent account change —
+   types the code on a customer's page and the app redeems it: the
+   code must exist, must belong to THEIR business, and must match the
+   device type; redemption creates the business's devices row, which
+   the existing pairing step then attaches to the customer. Unknown
+   codes and codes sold to a different business get the same plain
+   refusal (the app never confirms a code exists for someone else).
+   Devices registered before Phase 28 (already in the devices table)
+   keep working through the devices-row path in pairDevice. */
+// Pure verdict (exercised in Node): row is the device_codes row for
+// the typed code, or null when there is none the caller may see.
+function deviceCodeVerdict(row, businessId, type){
+  if(!row) return { ok: false, reason: 'unknown' };
+  if(row.business_id !== businessId) return { ok: false, reason: 'other' };
+  if(row.device_type !== type) return { ok: false, reason: 'type', actualType: row.device_type };
+  return { ok: true };
+}
+function deviceCodeError(v, type){
+  if(v && v.reason === 'type') return 'That code is for a ' + v.actualType + ', not a ' + type + '. Check which device you\u2019re adding.';
+  return 'That code isn\u2019t registered to your business. Check the code and try again \u2014 if you just bought this device, contact Genesis and we\u2019ll sort it out.';
+}
+// Redeem a sale code: validate it against device_codes, then create
+// the business's devices row from it. Resolves { device } or
+// { error: <plain message> }; rejects only on transport errors.
+function claimDeviceCode(code, type){
+  return sb.from('device_codes').select('*').eq('code', code).maybeSingle().then(function(cr){
+    if(cr.error) throw cr.error;
+    var v = deviceCodeVerdict(cr.data, me.business_id, type);
+    if(!v.ok) return { error: deviceCodeError(v, type) };
+    return sb.from('devices').insert({ business_id: me.business_id, device_id: code, device_type: type })
+      .select().single().then(function(ir){
+        if(ir.error) throw ir.error;
+        return { device: ir.data };
+      });
+  });
+}
 function pairDevice(type){
   if(!detailCustomer) return;
+  if(me.role !== 'owner'){ showErr('cd-pair-err','Only the business owner can add devices.'); return; }
   showErr('cd-pair-err',''); showOk('cd-pair-ok','');
   var deviceId = ($(type === 'probe' ? 'cd-probe-id' : 'cd-disp-id').value || '').trim();
-  if(!deviceId){ showErr('cd-pair-err','Enter the device ID printed on the ' + type + '.'); return; }
+  if(!deviceId){ showErr('cd-pair-err','Enter the code that came with the ' + type + '.'); return; }
+  // Step 1: a device already in this business's registry (registered
+  // in Settings, or paired before Phase 28) pairs directly.
   sb.from('devices').select('*').eq('business_id', me.business_id).eq('device_id', deviceId).maybeSingle().then(function(r){
     if(r.error){ showErr('cd-pair-err', r.error.message); return; }
-    var dev = r.data;
-    if(!dev){ showErr('cd-pair-err','That device isn\u2019t registered to your business. Register it in Settings \u2192 My devices first.'); return; }
-    if(dev.device_type !== type){ showErr('cd-pair-err','That ID belongs to a ' + dev.device_type + ', not a ' + type + '.'); return; }
-    if(dev.customer_id && dev.customer_id !== detailCustomer.id){ showErr('cd-pair-err','That device is already paired to another customer. Unpair it there first.'); return; }
-    // One device of each type per customer: free the current one first.
-    var clearOld = (detailDevices[type] && detailDevices[type].id !== dev.id)
-      ? sb.from('devices').update({ customer_id: null }).eq('id', detailDevices[type].id)
-      : Promise.resolve();
-    Promise.resolve(clearOld).then(function(){
-      sb.from('devices').update({ customer_id: detailCustomer.id }).eq('id', dev.id).then(function(u){
-        if(u.error){ showErr('cd-pair-err', u.error.message); return; }
-        showOk('cd-pair-ok','Paired. Live readings will appear on ' + detailCustomer.name + '\u2019s dashboard.');
-        renderDetailDevices(detailCustomer);
-        notifyPairing(detailCustomer);
-      });
+    if(r.data){
+      if(r.data.device_type !== type){ showErr('cd-pair-err','That code belongs to a ' + r.data.device_type + ', not a ' + type + '.'); return; }
+      finishPairDevice(type, r.data);
+      return;
+    }
+    // Step 2: redeem the Genesis sale code — this is what adds a
+    // newly bought device to the business, right here on the
+    // customer's page, with no other step anywhere else.
+    claimDeviceCode(deviceId, type).then(function(res){
+      if(res.error){ showErr('cd-pair-err', res.error); return; }
+      finishPairDevice(type, res.device);
+    }).catch(function(e){ showErr('cd-pair-err', (e && e.message) || 'Could not add that device. Try again.'); });
+  });
+}
+function finishPairDevice(type, dev){
+  if(dev.customer_id && dev.customer_id !== detailCustomer.id){ showErr('cd-pair-err','That device is already paired to another customer. Unpair it there first.'); return; }
+  // One device of each type per customer: free the current one first.
+  var clearOld = (detailDevices[type] && detailDevices[type].id !== dev.id)
+    ? sb.from('devices').update({ customer_id: null }).eq('id', detailDevices[type].id)
+    : Promise.resolve();
+  Promise.resolve(clearOld).then(function(){
+    sb.from('devices').update({ customer_id: detailCustomer.id }).eq('id', dev.id).then(function(u){
+      if(u.error){ showErr('cd-pair-err', u.error.message); return; }
+      showOk('cd-pair-ok','Paired. Live readings will appear on ' + detailCustomer.name + '\u2019s dashboard.');
+      renderDetailDevices(detailCustomer);
+      notifyPairing(detailCustomer);
     });
   });
 }
@@ -4968,16 +5023,23 @@ function renderDevices(){
 }
 $('btn-dev-add').addEventListener('click', function(){
   showErr('dev-err',''); showOk('dev-ok','');
+  if(me.role !== 'owner'){ showErr('dev-err','Only the business owner can add devices.'); return; }
   var deviceId = $('dev-id').value.trim();
-  if(!deviceId){ showErr('dev-err','Enter the device ID printed on the device.'); return; }
-  sb.from('devices').insert({ business_id: me.business_id, device_id: deviceId, device_type: $('dev-type').value }).then(function(r){
-    if(r.error){
-      showErr('dev-err', /duplicate|unique/.test(r.error.message || '') ? 'That device is already registered to your business.' : r.error.message);
-      return;
-    }
-    $('dev-id').value = '';
-    showOk('dev-ok','Device registered. Pair it from the customer\u2019s page.');
-    renderDevices();
+  var type = $('dev-type').value;
+  if(!deviceId){ showErr('dev-err','Enter the code that came with the device.'); return; }
+  // Phase 28: registering IS redeeming the Genesis sale code — a
+  // device can only enter a business through a code registered to
+  // that business, so nobody can claim a device that wasn't sold
+  // to them. Devices already in the registry say so plainly.
+  sb.from('devices').select('id').eq('business_id', me.business_id).eq('device_id', deviceId).maybeSingle().then(function(r){
+    if(r.error){ showErr('dev-err', r.error.message); return; }
+    if(r.data){ showErr('dev-err','That device is already added to your business. Pair it from the customer\u2019s page.'); return; }
+    claimDeviceCode(deviceId, type).then(function(res){
+      if(res.error){ showErr('dev-err', res.error); return; }
+      $('dev-id').value = '';
+      showOk('dev-ok','Device added. Pair it from the customer\u2019s page.');
+      renderDevices();
+    }).catch(function(e){ showErr('dev-err', (e && e.message) || 'Could not add that device. Try again.'); });
   });
 });
 
@@ -5488,9 +5550,7 @@ $('btn-cov-save').addEventListener('click', function(){
 // agrees. This replaces the pre-Phase 14 chemistry-first pin
 // priority as the color source. mapPriority below still computes
 // the chemistry verdict from each customer's MOST RECENT VISIT and
-// is kept for the popup's reason line (the popup keeps its
-// chemistry info: the priority reason plus the last test's date,
-// pH and ORP). Live probe readings live in the device backend
+// rides along on each pin entry. Live probe readings live in the device backend
 // (Sheets/Apps Script) and reach only the public customer
 // dashboard, so a paired probe's stale/offline state is not
 // visible here and is NOT a pin signal.
@@ -5499,12 +5559,16 @@ $('btn-cov-save').addEventListener('click', function(){
 // tech: assigned only), unioned with today's viewed-route stops so a
 // stop is never missing — Phase 24 exception: green (serviced /
 // on-track) customers are NOT pinned (see buildMapPinEntries);
-// pins stay colored by customerStatus, and a
-// pinned customer who is on today's viewed route is flagged in the
-// popup with their stop number (see renderRouteMap). Location from
-// "My location" / the live dot is used on this device only — never
-// sent to the server, never stored.
-var mapState = { map: null, layer: null, myDot: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0, pinGen: 0, routeOrder: {} };
+// pins stay colored by customerStatus.
+// Phase 28: tapping a pin SELECTS that pool — the marker's own click
+// opens the customer detail, exactly like tapping the customer's
+// name on their stop card. There is no intermediate popup any more:
+// the old popup's Open-customer button was the only way in, and a
+// pin rendered without its popup (or a popup that failed to open)
+// was a dead tap. Selection is bound per entry (each marker closes
+// over its own entry), so it cannot be affected by how the stops
+// list is sorted or re-sorted.
+var mapState = { map: null, layer: null, myDot: null, watchId: null, locMsgShown: false, entries: [], pending: [], geoBusy: false, lastGeoAt: 0, fitted: false, gen: 0, pinGen: 0, routeOrder: {}, placedAt: {} };
 
 function mapPriority(c, last){
   if(!last) return { color: 'grey', reason: 'No visits yet' };
@@ -5637,8 +5701,10 @@ function loadMapPinData(payload){
 // Pure pin-entry builder (exercised in Node): one entry per customer,
 // colored by the unified display status (Phase 24: displayStatus —
 // customerStatus plus the display-only yellow early tier), carrying
-// the chemistry verdict for the popup and the customer's stop number
-// on today's viewed route (null when they are not on it).
+// the chemistry verdict and the customer's stop number
+// on today's viewed route (null when they are not on it). Entries
+// are keyed by the customer object itself, never by list position,
+// so re-sorting the stops list cannot rebind a pin.
 function buildMapPinEntries(customers, lastByCust, completedKeys, routeOrder, now){
   return (customers || []).map(function(c){
     var last = (lastByCust || {})[c.id] || null;
@@ -5666,6 +5732,7 @@ function drawMapPins(customers, lastByCust, completedKeys, routeOrder){
     return e;
   });
   mapState.pending = [];
+  mapState.placedAt = {};
   mapState.fitted = false;
   if(mapState.layer) mapState.layer.clearLayers();
   var cache = geoCache();
@@ -5682,27 +5749,26 @@ function drawMapPins(customers, lastByCust, completedKeys, routeOrder){
   processGeoQueue();
 }
 
-// Pure popup content (exercised in Node): name, address, the unified
-// status label, the ideal service day, the stop number when the
-// customer is on today's viewed route, the chemistry verdict, the
-// last test line, and the Open customer button (wired in placePin).
-function pinPopupHtml(e){
-  var lastLine = e.last
-    ? '<div class="muted">Last test ' + new Date(e.last.started_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) +
-      (e.last.ph != null ? ' · pH ' + esc(e.last.ph) : '') +
-      (e.last.orp != null ? ' · ORP ' + esc(e.last.orp) : '') + '</div>'
-    : '';
-  return '<strong>' + esc(e.customer.name) + '</strong>' +
-    '<div class="muted">' + esc(e.customer.address || '') + '</div>' +
-    '<div>' + esc(statusChipText(e.status)) + '</div>' +
-    '<div class="muted">Ideal day: ' + esc(e.customer.service_day || 'Not set') + '</div>' +
-    (e.stopNo ? '<div>Stop #' + e.stopNo + ' today</div>' : '') +
-    '<div>' + esc(e.prio.reason) + '</div>' + lastLine +
-    '<div class="rowbtns"><button class="ghost small" type="button">Open customer</button></div>';
+// Pure (exercised in Node): pins that land on the exact same spot
+// (two pools at one address, an apartment complex, a geocode that
+// resolves a whole street to one point) are nudged apart in a small
+// spiral so every pin stays individually tappable — otherwise the
+// stacked pins underneath can never be selected. Index 0 (the first
+// pin at a spot) keeps the true coordinates.
+function pinOffsetFor(n){
+  if(!n || n < 1) return [0, 0];
+  var a = n * 2.39996; // golden angle: even spread, no repeats
+  var r = 0.00020 + 0.00015 * Math.floor((n - 1) / 8);
+  return [Math.cos(a) * r, Math.sin(a) * r];
 }
 
 function placePin(e, lat, lng){
   e.placed = true;
+  var spotKey = lat.toFixed(5) + ',' + lng.toFixed(5);
+  var n = mapState.placedAt[spotKey] || 0;
+  mapState.placedAt[spotKey] = n + 1;
+  var off = pinOffsetFor(n);
+  lat += off[0]; lng += off[1];
   var ps = statusStyle(e.status);
   var pinHtml = ps.symbol
     ? '<div class="cf-pin-dot cb-pin' + (ps.dark ? ' cb-dark' : '') + '" style="background:' + ps.hex + '">' + esc(ps.symbol) + '</div>'
@@ -5713,13 +5779,13 @@ function placePin(e, lat, lng){
     iconSize: [22, 22], iconAnchor: [11, 11]
   });
   var marker = L.marker([lat, lng], { icon: icon }).addTo(mapState.layer);
-  var node = document.createElement('div');
-  node.innerHTML = pinPopupHtml(e);
-  node.querySelector('button').addEventListener('click', function(){
-    if(mapState.map) mapState.map.closePopup();
-    openCustomerDetail(e.customer);
-  });
-  marker.bindPopup(node);
+  e.marker = marker;
+  // Phase 28: the pin itself is the selector — one tap opens this
+  // pin's customer, the same destination as the stop card's
+  // name/address tap (openCustomerDetail). The closure binds THIS
+  // entry, so the tap is correct for every status tier and survives
+  // any re-sort of the stops list.
+  marker.on('click', function(){ openCustomerDetail(e.customer); });
 }
 
 function fitMapToPins(){
