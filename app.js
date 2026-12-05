@@ -46,6 +46,8 @@ var covCustomers = {};        // Phase 7: id -> customer (names for the Coverage
 var covFormCustomer = null;   // Phase 7: customer the coverage form is open for
 var routeTechId = null;       // Phase 12: membership id whose route is being viewed
 var routeOverridesByCustomer = {}; // Phase 12: customer id -> today's override row
+var dueJobsMap = {};          // Phase 25: customer id -> open, dated, due-or-overdue job rows (rebuilt per route render)
+var dueEquipMap = {};         // Phase 25: customer id -> equipment rows (rebuilt per route render; due state via dueInfo)
 
 function $(id){ return document.getElementById(id); }
 function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
@@ -864,6 +866,85 @@ function loadRouteOverrides(customers){
     })
     .catch(function(){ routeOverridesByCustomer = {}; return []; });
 }
+/* ---------------- Phase 25: due jobs on route stops ---------------- */
+// Carter: each service listed in the route must also display if
+// that customer has another job due — and list whatever it is BY
+// NAME (filter cleaning, new equipment, vacuum rental, ...), so
+// due EQUIPMENT service (cleaning) is a due item too, in the same
+// list. What already existed: a separate "Jobs today" section
+// under the route list (renderRouteJobs) showing full Office job
+// cards for jobs dated exactly today — nothing on the stop cards
+// themselves, nothing for overdue jobs, nothing in the customer
+// detail. This phase adds the per-customer list; Jobs today stays.
+// Open = the statuses jobCard/jobAction treat as not finished:
+// 'scheduled' and 'in_progress' (completeJob -> 'completed',
+// cancel -> 'cancelled'; neither is ever "due" here).
+var OPEN_JOB_STATUSES = ['scheduled', 'in_progress'];
+// Pure (exercised in Node): from any array of job rows, this
+// customer's due jobs — open status, a scheduled_date that exists
+// and is <= todayKey, oldest first. Scope: when viewerTechId is
+// given (a tech viewing their own route, or the owner viewing
+// that tech's route), only jobs assigned to that tech or
+// unassigned (no technician_id) count — a tech never sees another
+// tech's jobs on a stop. viewerTechId null = no tech filter
+// (owner looking at an unassigned customer's detail).
+function dueJobsForCustomer(jobs, customerId, todayKey, viewerTechId){
+  var today = parseDateOnly(todayKey);
+  var out = [];
+  (jobs || []).forEach(function(j){
+    if(!j || j.customer_id !== customerId) return;
+    if(OPEN_JOB_STATUSES.indexOf(j.status) < 0) return;
+    if(!j.scheduled_date || j.scheduled_date > todayKey) return;
+    if(viewerTechId && j.technician_id && j.technician_id !== viewerTechId) return;
+    var d = parseDateOnly(j.scheduled_date);
+    var overdueDays = (today && d) ? Math.round((today.getTime() - d.getTime()) / 86400000) : 0;
+    out.push({ id: j.id, title: j.title || 'Job', scheduled_date: j.scheduled_date, overdueDays: overdueDays });
+  });
+  out.sort(function(a, b){
+    return String(a.scheduled_date).localeCompare(String(b.scheduled_date)) || String(a.title).localeCompare(String(b.title));
+  });
+  return out;
+}
+function dueJobWhenText(overdueDays){
+  return overdueDays > 0 ? 'overdue by ' + overdueDays + ' day' + (overdueDays === 1 ? '' : 's') : 'due today';
+}
+// Pure: Carter wants each due item LISTED BY NAME — jobs and due
+// equipment service together, oldest-due first. Jobs come from
+// dueJobsForCustomer (tech-scoped); equipment belongs to the
+// customer, not a tech, so the stop's own scoping covers it — its
+// due state is the Office dueInfo() verdict (days <= 0 = due
+// today or overdue; no base date or a future due date = not due).
+function dueItemsForCustomer(jobs, equipment, customerId, todayKey, viewerTechId){
+  var items = dueJobsForCustomer(jobs, customerId, todayKey, viewerTechId).map(function(j){
+    return { kind: 'job', name: j.title, overdueDays: j.overdueDays };
+  });
+  (equipment || []).forEach(function(eq){
+    if(!eq || eq.customer_id !== customerId) return;
+    var info = dueInfo(eq);
+    if(!info || info.days == null || info.days > 0) return;
+    items.push({ kind: 'equip', name: eq.name || eq.kind || 'Equipment', overdueDays: -info.days });
+  });
+  items.sort(function(a, b){
+    return (b.overdueDays - a.overdueDays) || String(a.name).localeCompare(String(b.name));
+  });
+  return items;
+}
+// Pure: one line per item — jobs by their title as entered,
+// equipment as "<name> — cleaning <when>".
+function dueItemLine(item){
+  if(item.kind === 'equip') return item.name + ' — cleaning ' + dueJobWhenText(item.overdueDays);
+  return item.name + ' — ' + dueJobWhenText(item.overdueDays);
+}
+// Pure: up to 3 named chips (JOB / EQUIP tag each), then a single
+// "+N more due" line when there are more.
+function dueItemsHtml(items){
+  if(!items || !items.length) return '';
+  var html = items.slice(0, 3).map(function(item){
+    return '<div><span class="chip warn">' + (item.kind === 'equip' ? 'EQUIP' : 'JOB') + ' · ' + esc(dueItemLine(item)) + '</span></div>';
+  }).join('');
+  if(items.length > 3) html += '<div><span class="chip">+' + (items.length - 3) + ' more due</span></div>';
+  return html;
+}
 function renderRoute(){
   var day = todayName();
   $('route-title').textContent = 'Routes · ' + day;
@@ -914,7 +995,25 @@ function finishRenderRoute(customers, bounds){
         .then(function(v){ return v.data || []; })
       : Promise.resolve([]);
     var keysP = loadCompletedVisitKeys(customers); // Phase 14: feeds customerStatus for rows + pins
-    return Promise.all([visitedP, lastP, bodyP, keysP]).then(function(res){
+    // Phase 25: ONE extra query for the whole render — every open,
+    // dated job in the business that is due today or overdue.
+    // drawRoute groups these per stop via dueJobsMap; the per-card
+    // tech scoping happens in dueJobsForCustomer.
+    var jobsP = sb.from('jobs').select('id, customer_id, title, status, scheduled_date, technician_id, created_at')
+        .eq('business_id', me.business_id).in('status', OPEN_JOB_STATUSES)
+        .not('scheduled_date', 'is', null).lte('scheduled_date', dateKey())
+      .then(function(r){ return (r && !r.error && r.data) || []; });
+    // Phase 25: the route path loads no equipment today, so ONE
+    // more query — equipment for the whole business, filtered in
+    // memory to the route's customers (grouped by customer below).
+    var equipP = sb.from('equipment').select('id, customer_id, name, kind, last_serviced_on, installed_on, service_interval_days')
+        .eq('business_id', me.business_id)
+      .then(function(r){ return (r && !r.error && r.data) || []; });
+    return Promise.all([visitedP, lastP, bodyP, keysP, jobsP, equipP]).then(function(res){
+      dueJobsMap = {};
+      (res[4] || []).forEach(function(j){ (dueJobsMap[j.customer_id] = dueJobsMap[j.customer_id] || []).push(j); });
+      dueEquipMap = {};
+      (res[5] || []).forEach(function(eq){ (dueEquipMap[eq.customer_id] = dueEquipMap[eq.customer_id] || []).push(eq); });
       var bodyByCust = {};
       res[2].forEach(function(b){ if(!bodyByCust[b.customer_id]) bodyByCust[b.customer_id] = b.id; });
       customers.forEach(function(c){ c._bodyId = bodyByCust[c.id] || null; });
@@ -1015,6 +1114,14 @@ function drawRoute(payload, note){
     else if(c._coveredByName) covTag = '<span class="chip">Covered by ' + esc(c._coveredByName) + ' today</span>';
     if(c._addedToday) covTag += '<span class="chip done">Added</span>';
     else if(c._movedToday) covTag += '<span class="chip done">Moved here today</span>';
+    // Phase 25: other work due for this customer, listed by name
+    // — due jobs + due equipment cleaning, oldest-due first, each
+    // its own display-only chip (no nested buttons; the card's
+    // taps are unchanged, and it renders for open-visit stops
+    // too). Jobs are scoped to the viewed route's tech (a tech's
+    // own id; the owner sees the viewed tech's + unassigned jobs,
+    // never another tech's); equipment rides the stop's scoping.
+    var jobChip = dueItemsHtml(dueItemsForCustomer(dueJobsMap[c.id] || [], dueEquipMap[c.id] || [], c.id, dateKey(), viewedTech));
     var action = '';
     if(openInfo){
       action = ' <span class="chip done">Checked in · ' + esc(fmtTime(openInfo.startedAt)) + '</span>' +
@@ -1048,7 +1155,7 @@ function drawRoute(payload, note){
       '<h3 data-open-cust="' + c.id + '">' + statusDot + esc(c.name) + '</h3>' +
       '<div class="muted" data-open-cust="' + c.id + '">' + esc(c.address || '') + '</div>' +
       '<div class="muted">Tech: ' + esc(techName) + '</div>' +
-      chip + statusChip + covTag + action + controls +
+      chip + statusChip + covTag + jobChip + action + controls +
       '</div>';
   });
   $('route-list').innerHTML = html;
@@ -3174,6 +3281,7 @@ function openCustomerDetail(c){
     '<div class="muted">pH ' + esc(c.ph_min) + '–' + esc(c.ph_max) + ' · ORP ' + esc(c.orp_min) + '–' + esc(c.orp_max) + '</div>' +
     (c.phone ? '<div class="muted">' + esc(c.phone) + '</div>' : '') +
     (c.email ? '<div class="muted">' + esc(c.email) + '</div>' : '') +
+    '<div id="cd-duejobs"></div>' +
     (contactBtns ? '<div class="rowbtns">' + contactBtns + '</div>' : '') +
     (me.role === 'owner' ? '<div class="rowbtns"><button class="ghost" id="cd-edit-btn">Edit customer</button></div>' : '');
   var editBtn = $('cd-edit-btn');
@@ -3182,6 +3290,7 @@ function openCustomerDetail(c){
     showTab('route');
     $('cust-form-card').scrollIntoView();
   });
+  renderDetailDueItems(c);
   renderDetailBodies();
   renderDetailEquipment();
   renderDetailHistory();
@@ -3192,6 +3301,31 @@ function openCustomerDetail(c){
   window.scrollTo(0, 0);
 }
 $('btn-back-routes').addEventListener('click', function(){ detailCustomer = null; showTab('route'); });
+// Phase 25: the same by-name due list as the route stop cards
+// (due jobs + due equipment cleaning), at the top of the customer
+// detail. Job scope mirrors the route: a tech sees jobs assigned
+// to them or unassigned; the owner sees jobs for the customer's
+// assigned tech or unassigned (unassigned customer -> no tech
+// filter, the owner sees all of that customer's due jobs).
+// Equipment rides the customer's own scoping, as on the route.
+function renderDetailDueItems(c){
+  var el = $('cd-duejobs');
+  if(!el) return;
+  var viewer = me.role === 'tech' ? me.id : (c.technician_id || null);
+  Promise.all([
+    sb.from('jobs').select('id, customer_id, title, status, scheduled_date, technician_id, created_at')
+      .eq('business_id', me.business_id).eq('customer_id', c.id).in('status', OPEN_JOB_STATUSES)
+      .not('scheduled_date', 'is', null).lte('scheduled_date', dateKey())
+      .then(function(r){ return (r && !r.error && r.data) || []; }),
+    sb.from('equipment').select('id, customer_id, name, kind, last_serviced_on, installed_on, service_interval_days')
+      .eq('customer_id', c.id)
+      .then(function(r){ return (r && !r.error && r.data) || []; })
+  ]).then(function(res){
+    if(!detailCustomer || detailCustomer.id !== c.id) return;
+    var target = $('cd-duejobs');
+    if(target) target.innerHTML = dueItemsHtml(dueItemsForCustomer(res[0], res[1], c.id, dateKey(), viewer));
+  });
+}
 function renderDetailBodies(){
   if(!detailCustomer) return;
   sb.from('bodies_of_water').select('*').eq('customer_id', detailCustomer.id).order('name').then(function(r){
