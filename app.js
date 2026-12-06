@@ -812,13 +812,16 @@ function applyCoverageToRoute(customers){
 // rows (every field check-in needs rides along; finishRenderRoute
 // adds _bodyId exactly as it does for scheduled stops).
 // Phase 17: "scheduled" is the occurrence test (serviceDueInfo), not
-// a bare weekday match — a biweekly pool is scheduled only on its
-// on-weeks, a monthly pool only on its Nth weekday. For an unplanned
-// customer the test reduces to exactly the old weekday match. A
-// customer reaches a route only when scheduled today, carried by an
-// approved coverage request, or placed by a route override — the
-// same three doors as before (the renderRoute base query loads the
-// weekday superset; coverage/override fetches add the rest).
+// a bare weekday match — a 14-day pool is scheduled only on its
+// on-weeks. Phase 33: with day-count frequencies the test is the
+// ONLY scheduled filter — a 10-day pool's occurrences drift across
+// weekdays, and it is scheduled exactly on its occurrence dates.
+// For an unplanned customer the test reduces to exactly the old
+// weekday match. A customer reaches a route only when scheduled
+// today, carried by an approved coverage request, or placed by a
+// route override — the same three doors as before (the renderRoute
+// base query loads every active customer; coverage/override
+// fetches add the rest).
 function buildRouteForTech(customers, overrides, techId, dayName, now){
   var byCust = {};
   (overrides || []).forEach(function(o){ byCust[o.customer_id] = o; });
@@ -962,12 +965,18 @@ function renderRoute(){
   renderDirectory(); // Phase 14: the directory lives in this view now
   var bounds = dayBoundsISO();
   renderRoutePicker();
-  // The base query loads every scheduled stop in the business (RLS
-  // lets members read them): coverage and overrides can move any of
-  // them onto the viewed route, so filtering by tech here would
-  // strand moved stops. The per-tech filter happens in the merge.
+  // The base query loads every active customer in the business
+  // (RLS lets members read them): coverage and overrides can move
+  // any of them onto the viewed route, so filtering by tech here
+  // would strand moved stops. The per-tech filter happens in the
+  // merge. Phase 33: it no longer filters by service_day either —
+  // a plan whose day-count is not a multiple of 7 falls on
+  // DIFFERENT weekdays over time, so a weekday superset would
+  // strand it on its actual due dates; buildRouteForTech's
+  // occurrence test (isServiceOccurrence) does the real
+  // scheduled-today filtering on the full set.
   sb.from('customers').select('*')
-    .eq('business_id', me.business_id).eq('service_day', day).eq('active', true)
+    .eq('business_id', me.business_id).eq('active', true)
     .order('name')
     .then(function(r){
       if(r.error){ renderRouteFromCache('Could not load stops (offline?). Showing the last saved list.'); return; }
@@ -1383,15 +1392,21 @@ function removeRouteStop(cust){
 // directory and route/map status.
 // Phase 17: the lookback is 6 days for weekly pools (their due date
 // is never older), but a planned pool's current occurrence can be
-// ~5 weeks back (monthly), and its covering visit sits in
-// [D, D+6] — so when any known customer carries a plan, the window
-// widens to 45 days. Extra older keys are inert for weekly pools:
-// the weekly rule only reads keys inside its own [D, D+6] window.
+// weeks back, and its covering visit sits in [D, D+6] — so when
+// any known customer carries a plan, the window widens. Phase 33:
+// the widened window scales with the largest day-count in play
+// (a 30-day plan's occurrence can sit ~5 weeks back, the case the
+// old flat 45 was tuned to; a longer interval needs more).
+// Extra older keys are inert for weekly pools: the weekly rule
+// only reads keys inside its own [D, D+6] window.
 function visitLookbackDays(lists){
-  var planned = (lists || []).some(function(list){
-    return (list || []).some(function(c){ return hasServicePlan(c); });
+  var planned = false, maxFreq = 0;
+  (lists || []).forEach(function(list){
+    (list || []).forEach(function(c){
+      if(hasServicePlan(c)){ planned = true; maxFreq = Math.max(maxFreq, freqDays(c.service_frequency)); }
+    });
   });
-  return planned ? 45 : 6;
+  return planned ? Math.max(45, maxFreq + 6) : 6;
 }
 // Phase 24: side channel from loadCompletedVisitKeys — the same
 // query already selects finished_at, so the completion TIMES ride
@@ -3536,8 +3551,36 @@ function officeEmptyText(section, role){
    quote IS a plan exactly when it has BOTH a technician and a
    service day (isPlanQuote). The is_regular_service column is
    still written, derived the same way, so stored data agrees. */
+/* Phase 33: frequency is a DAY COUNT, not a named cadence
+   (Carter, 2026-12-05: 'Change frequency to "frequency (days)"
+   and allow for numerical input'). quotes.frequency and
+   customers.service_frequency are integers now (phase33.sql
+   converted the stored text: weekly→7, biweekly→14,
+   monthly→30). Any positive integer is a valid plan: 7 = weekly,
+   14 = every 2 weeks, 10 = every 10 days (drifts across
+   weekdays — intended), 1 = every day. */
+// The one read path for a stored frequency: returns a positive
+// integer day-count, defaulting to 7 (weekly). Legacy text from
+// an unmigrated row is coerced defensively (weekly→7,
+// biweekly→14, monthly→30); numeric strings, empty, zero,
+// negative and non-numeric input all land on a sane value —
+// nothing invalid is ever stored or stepped on.
+function freqDays(f){
+  if(f == null || f === '') return 7;
+  if(typeof f === 'string'){
+    var t = f.trim().toLowerCase();
+    if(t === 'weekly') return 7;
+    if(t === 'biweekly') return 14;
+    if(t === 'monthly') return 30;
+    var n = parseInt(t, 10);
+    return (isFinite(n) && n >= 1) ? n : 7;
+  }
+  var v = Math.floor(Number(f));
+  return (isFinite(v) && v >= 1) ? v : 7;
+}
 function freqLabel(f){
-  return f === 'biweekly' ? 'every 2 weeks' : f === 'monthly' ? 'monthly' : 'weekly';
+  var n = freqDays(f);
+  return n === 1 ? 'Every day' : 'Every ' + n + ' days';
 }
 // THE plan-ness rule (Phase 18): technician AND service day set.
 // Every Phase 17 read of is_regular_service now goes through this.
@@ -3553,7 +3596,7 @@ function quotePlanFields(techId, day, freq, start, end){
     is_regular_service: isPlan,
     technician_id: techId || null,
     service_day: isPlan ? day : null,
-    frequency: isPlan ? (freq || 'weekly') : null,
+    frequency: isPlan ? freqDays(freq) : null,
     service_start: isPlan ? (start || null) : null,
     service_end: isPlan ? (end || null) : null
   };
@@ -3607,7 +3650,7 @@ function applyQuotePlan(q){
   var patch = {
     technician_id: q.technician_id || null,
     service_day: q.service_day || null,
-    service_frequency: q.frequency || 'weekly',
+    service_frequency: freqDays(q.frequency),
     service_start: q.service_start || null,
     service_end: q.service_end || null,
     service_quote_id: q.id
@@ -3638,7 +3681,7 @@ function resetQuoteForm(){
   editingQuoteId = null; editingQuote = null;
   $('quote-form-title').textContent = 'New quote';
   $('qf-title').value = ''; $('qf-details').value = ''; $('qf-amount').value = '';
-  $('qf-tech').value = ''; $('qf-day').value = ''; $('qf-freq').value = 'weekly';
+  $('qf-tech').value = ''; $('qf-day').value = ''; $('qf-freq').value = '7';
   $('qf-start').value = dateKey(); $('qf-end').value = '';
   $('btn-quote-cancel').classList.add('hidden');
   showErr('qf-err', '');
@@ -3652,7 +3695,7 @@ function fillQuoteForm(q){
   $('qf-details').value = q.details || '';
   $('qf-tech').value = q.technician_id || '';
   $('qf-day').value = q.service_day || '';
-  $('qf-freq').value = q.frequency || 'weekly';
+  $('qf-freq').value = freqDays(q.frequency);
   $('qf-start').value = q.service_start || '';
   $('qf-end').value = q.service_end || '';
   $('btn-quote-cancel').classList.remove('hidden');
@@ -5344,12 +5387,14 @@ function updateNotifBadge(){
 }
 /* ---------------- Phase 17: service plans (frequency + timeframe) ----
    A regular-service quote, once approved, writes its plan onto the
-   customer: service_frequency ('weekly' | 'biweekly' | 'monthly';
-   null = weekly), service_start / service_end (date strings or
-   null = unbounded), service_quote_id. serviceDueInfo generalizes
-   the Phase 10 weekly rule over those fields. A customer with NO
-   plan fields reduces to the plain weekly rule everywhere below,
-   and serviceItemFor keeps its original code path for them.
+   customer: service_frequency (Phase 33: an integer DAY COUNT —
+   7 = weekly, 14 = every 2 weeks, 30 = every 30 days; null = 7,
+   and freqDays coerces any legacy text), service_start /
+   service_end (date strings or null = unbounded),
+   service_quote_id. serviceDueInfo generalizes the Phase 10
+   weekly rule over those fields. A customer with NO plan fields
+   reduces to the plain weekly rule everywhere below, and
+   serviceItemFor keeps its original code path for them.
    All helpers are pure and work on local-midnight Dates. */
 function hasServicePlan(c){
   return !!(c && (c.service_frequency || c.service_start || c.service_end || c.service_quote_id));
@@ -5361,72 +5406,52 @@ function firstWeekdayOnOrAfter(d, idx){
   x.setDate(x.getDate() + ((idx - x.getDay() + 7) % 7));
   return x;
 }
-function weekOfMonthOf(d){ return Math.floor((d.getDate() - 1) / 7) + 1; }
-// The Nth occurrence of weekday idx in (year, month); when the
-// month has no Nth occurrence (N = 5, only four present), clamps
-// to the last one — a "5th Monday" plan falls on the last Monday
-// instead of skipping the month.
-function monthlyOccurrence(year, month, idx, n){
-  var firstDay = new Date(year, month, 1).getDay();
-  var day = 1 + ((idx - firstDay + 7) % 7) + (n - 1) * 7;
-  var daysInMonth = new Date(year, month + 1, 0).getDate();
-  if(day > daysInMonth) day -= 7;
-  return new Date(year, month, day);
+// Whole calendar days from a to b (both local-midnight Dates).
+// Rounding absorbs the DST hour, so the stepping math below
+// stays in exact calendar days.
+function daysBetween(a, b){
+  return Math.round((dayStartOf(b).getTime() - dayStartOf(a).getTime()) / 86400000);
 }
-// Anchor occurrence for a stepping plan. A plan with a start
-// anchors on its own first service weekday; an unanchored
-// biweekly plan anchors on a fixed epoch week (the week of
-// 1970-01-04, a Sunday) so its parity is stable across renders.
+// Anchor occurrence for a stepping plan (Phase 33): the first
+// occurrence every other occurrence is counted from. A plan
+// with a start anchors on its own first service weekday on or
+// after the start; an unanchored plan anchors on the same
+// weekday in a fixed epoch week (the week of 1970-01-04, a
+// Sunday) so its phase is stable across renders — the
+// pre-Phase 33 unanchored-biweekly rule, now applied to every
+// day-count so an existing start-less 14-day customer keeps
+// exactly the phase it had.
 function planAnchor(c, idx){
   if(c.service_start) return firstWeekdayOnOrAfter(parseDateOnly(c.service_start), idx);
-  if((c.service_frequency || 'weekly') === 'biweekly') return firstWeekdayOnOrAfter(new Date(1970, 0, 4), idx);
-  return null;
+  return firstWeekdayOnOrAfter(new Date(1970, 0, 4), idx);
 }
-// First occurrence of the plan's service weekday on/after `date`.
-// Monthly plans fall on the Nth occurrence of the weekday in each
-// month, N = week-of-month of (service_start, else refNow).
-function firstOccurrenceOnOrAfter(c, date, refNow){
+// First occurrence on/after `date` (Phase 33): occurrences are
+// anchor + k × N days for the plan's day-count N (freqDays). For
+// N = 7 this is exactly the old weekly rule — every service
+// weekday from the anchor on; for N = 14 with a start anchor it
+// reproduces the old biweekly rule. N not a multiple of 7
+// drifts across weekdays BY DESIGN ("every 10 days" means every
+// 10 days), and every consumer below works off these occurrence
+// dates, never a bare weekday match.
+function firstOccurrenceOnOrAfter(c, date){
   var idx = WEEKDAY_NAMES.indexOf(c.service_day || '');
   if(idx < 0) return null;
-  var freq = c.service_frequency || 'weekly';
+  var anchor = planAnchor(c, idx);
   var d = dayStartOf(date);
-  if(freq === 'monthly'){
-    var n = weekOfMonthOf(c.service_start ? parseDateOnly(c.service_start) : dayStartOf(refNow || new Date()));
-    var y = d.getFullYear(), m = d.getMonth();
-    for(var i = 0; i < 3; i++){
-      var occ = monthlyOccurrence(y, m, idx, n);
-      if(occ >= d) return occ;
-      m++; if(m > 11){ m = 0; y++; }
-    }
-    return null;
-  }
-  if(freq === 'biweekly'){
-    var anchor = planAnchor(c, idx);
-    if(d <= anchor) return anchor;
-    var steps = Math.ceil((d.getTime() - anchor.getTime()) / (14 * 86400000));
-    return addDaysTo(anchor, steps * 14);
-  }
-  return firstWeekdayOnOrAfter(d, idx);
+  if(d <= anchor) return anchor;
+  var n = freqDays(c.service_frequency);
+  var steps = Math.ceil(daysBetween(anchor, d) / n);
+  return addDaysTo(anchor, steps * n);
 }
 // All occurrences in [from, to] (local dates), ascending.
-function serviceOccurrences(c, from, to, refNow){
+function serviceOccurrences(c, from, to){
   var idx = WEEKDAY_NAMES.indexOf(c.service_day || '');
   if(idx < 0) return [];
-  var freq = c.service_frequency || 'weekly';
+  var n = freqDays(c.service_frequency);
   var out = [];
-  if(freq === 'monthly'){
-    var n = weekOfMonthOf(c.service_start ? parseDateOnly(c.service_start) : dayStartOf(refNow || new Date()));
-    var y = from.getFullYear(), m = from.getMonth();
-    while(y < to.getFullYear() || (y === to.getFullYear() && m <= to.getMonth())){
-      var occ = monthlyOccurrence(y, m, idx, n);
-      if(occ >= from && occ <= to) out.push(occ);
-      m++; if(m > 11){ m = 0; y++; }
-    }
-    return out;
-  }
-  var step = freq === 'biweekly' ? 14 : 7;
-  var o = firstOccurrenceOnOrAfter(c, from, refNow);
-  while(o && o <= to){ out.push(o); o = addDaysTo(o, step); }
+  var o = firstOccurrenceOnOrAfter(c, from);
+  var end = dayStartOf(to);
+  while(o && o <= end){ out.push(o); o = addDaysTo(o, n); }
   return out;
 }
 // The generalized due picture for one customer at `now`:
@@ -5447,7 +5472,11 @@ function serviceDueInfo(c, now){
   var state = 'active';
   if(startD && today < startD) state = 'before';
   else if(endD && today > endD) state = 'ended';
-  var occ = serviceOccurrences(c, addDaysTo(today, -70), addDaysTo(today, 70), now);
+  // Phase 33: the scan window scales with the day-count — a
+  // long-interval plan's current occurrence can sit nearly N
+  // days back (the old fixed ±70 covered every named cadence).
+  var span = Math.max(70, freqDays(c.service_frequency) + 7);
+  var occ = serviceOccurrences(c, addDaysTo(today, -span), addDaysTo(today, span));
   var currentDue = null;
   for(var i = 0; i < occ.length; i++){
     var o = occ[i];
@@ -5457,7 +5486,7 @@ function serviceDueInfo(c, now){
     currentDue = o;
   }
   var nextDue = null;
-  var cand = firstOccurrenceOnOrAfter(c, state === 'before' && startD ? startD : today, now);
+  var cand = firstOccurrenceOnOrAfter(c, state === 'before' && startD ? startD : today);
   if(cand && (!startD || cand >= startD) && (!endD || cand <= endD)) nextDue = cand;
   return { inWindow: state === 'active', nextDue: nextDue, currentDue: currentDue, state: state };
 }
@@ -5926,7 +5955,7 @@ function refreshNotifications(){
   // Completed visits can only cover a due date from 6 days back
   // (the oldest possible weekly D), so one small window query
   // serves all — Phase 17 widens it when any pool carries a plan
-  // (a monthly due date can sit ~5 weeks back; see
+  // (a long-interval due date can sit weeks back; see
   // visitLookbackDays).
   var start = new Date(); start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - visitLookbackDays([customersCache]));
