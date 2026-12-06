@@ -4724,6 +4724,10 @@ $('btn-cd-mark').addEventListener('click', function(){ markServiced(); });
 
 /* ---------------- Phase 3: dashboard sharing, live data, pairing ---------------- */
 var detailDevices = { probe: null, dispenser: null };
+// Phase 35: set by finishPairDevice on a successful pairing;
+// drawPairState consumes it (once the fresh pairing state is on
+// screen) to run the automatic live check for that customer.
+var pairCheckAfterDraw = null;
 function canUseDashboard(c){
   // Owner: every customer. Tech: only customers assigned to them.
   return me.role === 'owner' || !!(c && c.technician_id === me.id);
@@ -4771,6 +4775,13 @@ function drawPairState(){
   $('btn-unpair-probe').classList.toggle('hidden', !p);
   $('btn-unpair-disp').classList.toggle('hidden', !d);
   drawPairRefresh();
+  // Phase 35: a pairing that just succeeded asked for an automatic
+  // live check once the fresh pairing state is on screen — run it
+  // now (and clear the flag on any draw, so it can never fire late
+  // against a page the employer has since moved to).
+  var pendingCheck = (pairCheckAfterDraw && pairCheckAfterDraw === detailCustomer) ? detailCustomer : null;
+  pairCheckAfterDraw = null;
+  if(pendingCheck) startPairAutoCheck(pendingCheck);
 }
 /* ---------------- Phase 28: device codes (Genesis sale codes) -------
    Carter sells a device kit and hands the buyer a code (the code that
@@ -4794,37 +4805,64 @@ function deviceCodeVerdict(row, businessId, type){
   if(row.device_type !== type) return { ok: false, reason: 'type', actualType: row.device_type };
   return { ok: true };
 }
-function deviceCodeError(v, type){
-  if(v && v.reason === 'type') return 'That code is for a ' + v.actualType + ', not a ' + type + '. Check which device you\u2019re adding.';
-  return 'That code isn\u2019t registered to your business. Check the code and try again \u2014 if you just bought this device, contact Genesis and we\u2019ll sort it out.';
+/* ---------------- Phase 35: one plain verdict for pairing ----------
+   pairVerdictText is the ONLY place pairing feedback wording
+   lives: the customer-page Devices card and the Settings →
+   My devices card both render through it, so the words can
+   never drift apart. 'unknown' (no such code) and 'other'
+   (sold to a different business) deliberately collapse into
+   the single 'not-registered' message — the app never confirms
+   a code exists for someone else (the Phase 28 property). Raw
+   database error text is never shown on these paths: every
+   failure lands on 'save-failed' (or a specific verdict). */
+function pairVerdictText(v){
+  switch(v && v.kind){
+    case 'empty': return 'Enter the code that came with the device.';
+    case 'not-owner': return 'Only the business owner can add devices.';
+    case 'not-registered': return 'That code isn\u2019t registered to your business. Check the code, or contact Genesis if you bought a device and the code was supposed to be added for you.';
+    case 'wrong-type': return 'That code is for a ' + v.actualType + ', not a ' + v.requestedType + '.';
+    case 'paired-elsewhere': return 'That device is already paired to another customer. Unpair it there first.';
+    case 'already-added': return 'That device is already added to your business. Pair it from the customer\u2019s page.';
+    case 'added': return 'Device added. Pair it from the customer\u2019s page.';
+    case 'paired': return 'Paired \u2014 ' + v.type + ' added to ' + v.customerName + '.';
+    case 'unpair-failed': return 'Couldn\u2019t unpair that device \u2014 check your connection and try again.';
+    default: return 'Couldn\u2019t add that device \u2014 check your connection and try again.';
+  }
+}
+// Map a deviceCodeVerdict result onto a pairVerdictText outcome:
+// unknown and other-business are the same message by design.
+function codeVerdictOutcome(v, type){
+  if(v && v.reason === 'type') return { kind: 'wrong-type', actualType: v.actualType, requestedType: type };
+  return { kind: 'not-registered' };
 }
 // Redeem a sale code: validate it against device_codes, then create
 // the business's devices row from it. Resolves { device } or
-// { error: <plain message> }; rejects only on transport errors.
+// { error: <plain message from pairVerdictText> } — it never
+// rejects and never surfaces raw database error text (Phase 35).
 function claimDeviceCode(code, type){
   return sb.from('device_codes').select('*').eq('code', code).maybeSingle().then(function(cr){
-    if(cr.error) throw cr.error;
+    if(cr.error) return { error: pairVerdictText({ kind: 'save-failed' }) };
     var v = deviceCodeVerdict(cr.data, me.business_id, type);
-    if(!v.ok) return { error: deviceCodeError(v, type) };
+    if(!v.ok) return { error: pairVerdictText(codeVerdictOutcome(v, type)) };
     return sb.from('devices').insert({ business_id: me.business_id, device_id: code, device_type: type })
       .select().single().then(function(ir){
-        if(ir.error) throw ir.error;
+        if(ir.error) return { error: pairVerdictText({ kind: 'save-failed' }) };
         return { device: ir.data };
       });
   });
 }
 function pairDevice(type){
   if(!detailCustomer) return;
-  if(me.role !== 'owner'){ showErr('cd-pair-err','Only the business owner can add devices.'); return; }
+  if(me.role !== 'owner'){ showErr('cd-pair-err', pairVerdictText({ kind: 'not-owner' })); return; }
   showErr('cd-pair-err',''); showOk('cd-pair-ok','');
   var deviceId = ($(type === 'probe' ? 'cd-probe-id' : 'cd-disp-id').value || '').trim();
-  if(!deviceId){ showErr('cd-pair-err','Enter the code that came with the ' + type + '.'); return; }
+  if(!deviceId){ showErr('cd-pair-err', pairVerdictText({ kind: 'empty' })); return; }
   // Step 1: a device already in this business's registry (registered
   // in Settings, or paired before Phase 28) pairs directly.
   sb.from('devices').select('*').eq('business_id', me.business_id).eq('device_id', deviceId).maybeSingle().then(function(r){
-    if(r.error){ showErr('cd-pair-err', r.error.message); return; }
+    if(r.error){ showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' })); return; }
     if(r.data){
-      if(r.data.device_type !== type){ showErr('cd-pair-err','That code belongs to a ' + r.data.device_type + ', not a ' + type + '.'); return; }
+      if(r.data.device_type !== type){ showErr('cd-pair-err', pairVerdictText({ kind: 'wrong-type', actualType: r.data.device_type, requestedType: type })); return; }
       finishPairDevice(type, r.data);
       return;
     }
@@ -4834,20 +4872,26 @@ function pairDevice(type){
     claimDeviceCode(deviceId, type).then(function(res){
       if(res.error){ showErr('cd-pair-err', res.error); return; }
       finishPairDevice(type, res.device);
-    }).catch(function(e){ showErr('cd-pair-err', (e && e.message) || 'Could not add that device. Try again.'); });
+    }).catch(function(){ showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' })); });
   });
 }
 function finishPairDevice(type, dev){
-  if(dev.customer_id && dev.customer_id !== detailCustomer.id){ showErr('cd-pair-err','That device is already paired to another customer. Unpair it there first.'); return; }
+  if(dev.customer_id && dev.customer_id !== detailCustomer.id){ showErr('cd-pair-err', pairVerdictText({ kind: 'paired-elsewhere' })); return; }
   // One device of each type per customer: free the current one first.
   var clearOld = (detailDevices[type] && detailDevices[type].id !== dev.id)
     ? sb.from('devices').update({ customer_id: null }).eq('id', detailDevices[type].id)
     : Promise.resolve();
   Promise.resolve(clearOld).then(function(){
     sb.from('devices').update({ customer_id: detailCustomer.id }).eq('id', dev.id).then(function(u){
-      if(u.error){ showErr('cd-pair-err', u.error.message); return; }
-      showOk('cd-pair-ok','Paired. Live readings will appear on ' + detailCustomer.name + '\u2019s dashboard.');
+      if(u.error){ showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' })); return; }
+      // Phase 35: flag the automatic live check BEFORE the redraw
+      // (drawPairState runs it once the fresh state is on screen),
+      // and write the verdict AFTER renderDetailDevices — it
+      // clears the ok/err lines on entry, so writing first would
+      // wipe the verdict before the employer ever sees it.
+      pairCheckAfterDraw = detailCustomer;
       renderDetailDevices(detailCustomer);
+      showOk('cd-pair-ok', pairVerdictText({ kind: 'paired', type: type, customerName: detailCustomer.name }));
       notifyPairing(detailCustomer);
     });
   });
@@ -4858,9 +4902,9 @@ function unpairDevice(type){
   if(!dev) return;
   showErr('cd-pair-err',''); showOk('cd-pair-ok','');
   sb.from('devices').update({ customer_id: null }).eq('id', dev.id).then(function(r){
-    if(r.error){ showErr('cd-pair-err', r.error.message); return; }
-    showOk('cd-pair-ok','Unpaired.');
+    if(r.error){ showErr('cd-pair-err', pairVerdictText({ kind: 'unpair-failed' })); return; }
     renderDetailDevices(detailCustomer);
+    showOk('cd-pair-ok','Unpaired.');
     notifyPairing(detailCustomer);
   });
 }
@@ -5037,6 +5081,14 @@ function drawPairRefresh(){
   // any earlier refresh result is stale by then, so clear it,
   // invalidate an in-flight call, and re-arm the button.
   pairRefreshFlight++;
+  // Phase 35: a redraw likewise retires the post-pair auto check —
+  // its line belongs to the pairing state that was on screen, and
+  // a check still in flight must not write into the new page.
+  // (drawPairState starts a fresh check AFTER this runs when a
+  // pairing just succeeded, so this never eats a live one.)
+  pairAutoCheckFlight++;
+  var checkStatus = $('cd-pair-check-status');
+  if(checkStatus){ checkStatus.textContent = ''; checkStatus.classList.add('hidden'); }
   var btn = $('btn-cd-pair-refresh');
   btn.disabled = false;
   var status = $('cd-pair-refresh-status');
@@ -5069,6 +5121,40 @@ $('btn-cd-pair-refresh').addEventListener('click', function(){
     status.textContent = 'Live probe · ' + liveWhen(live.latest.time) + ' — pH ' + liveFmt(live.latest.ph, 2) + ', ORP ' + liveFmt(live.latest.orp, 0);
   });
 });
+
+/* ---------------- Phase 35: automatic live check after pairing ------
+   A successful pairing used to end there: to learn whether the
+   device was actually reporting, the employer had to notice the
+   Refresh probe data button and tap it as a separate step. Now
+   finishPairDevice flags the customer (pairCheckAfterDraw) and
+   drawPairState, which runs once the fresh pairing state is on
+   screen, starts this check automatically: the same
+   fetchLive(refresh=1) call the Phase 8c Refresh button makes,
+   reported on its own line in the Devices card. The pairing
+   verdict renders first and stands whatever the check finds; a
+   failed or empty check only fills the check line, it never
+   makes a good pairing look failed. pairAutoCheckFlight (bumped
+   by every redraw in drawPairRefresh) plus the detailCustomer
+   identity check keep a stale check from writing into another
+   customer's page. Without a device endpoint/token there is
+   nothing to check against, so the line simply stays hidden. */
+var pairAutoCheckFlight = 0; // bumped to invalidate in-flight auto checks
+function startPairAutoCheck(c){
+  var status = $('cd-pair-check-status');
+  if(!status) return;
+  if(!c || !business || !business.device_endpoint || !c.dashboard_token){ status.classList.add('hidden'); return; }
+  var flight = ++pairAutoCheckFlight;
+  status.classList.remove('hidden');
+  status.textContent = 'Checking\u2026';
+  fetchLive(c, true, function(err, live){
+    if(flight !== pairAutoCheckFlight || detailCustomer !== c) return;
+    if(err || !live || live.error || !live.latest){
+      status.textContent = 'No reading yet \u2014 the probe hasn\u2019t reported. Make sure it\u2019s powered on and connected, then tap Refresh.';
+      return;
+    }
+    status.textContent = 'Live \u00b7 ' + liveWhen(live.latest.time) + ' \u2014 pH ' + liveFmt(live.latest.ph, 2) + ', ORP ' + liveFmt(live.latest.orp, 0);
+  });
+}
 
 /* ---------------- Phase 8b: manual chlorine dosing ---------------- */
 // Dosing is physical, so the single-dose button needs a confirm
@@ -6254,23 +6340,25 @@ function renderDevices(){
 }
 $('btn-dev-add').addEventListener('click', function(){
   showErr('dev-err',''); showOk('dev-ok','');
-  if(me.role !== 'owner'){ showErr('dev-err','Only the business owner can add devices.'); return; }
+  if(me.role !== 'owner'){ showErr('dev-err', pairVerdictText({ kind: 'not-owner' })); return; }
   var deviceId = $('dev-id').value.trim();
   var type = $('dev-type').value;
-  if(!deviceId){ showErr('dev-err','Enter the code that came with the device.'); return; }
+  if(!deviceId){ showErr('dev-err', pairVerdictText({ kind: 'empty' })); return; }
   // Phase 28: registering IS redeeming the Genesis sale code — a
   // device can only enter a business through a code registered to
   // that business, so nobody can claim a device that wasn't sold
   // to them. Devices already in the registry say so plainly.
+  // Phase 35: every message here comes from pairVerdictText, the
+  // same wording the customer-page Devices card uses.
   sb.from('devices').select('id').eq('business_id', me.business_id).eq('device_id', deviceId).maybeSingle().then(function(r){
-    if(r.error){ showErr('dev-err', r.error.message); return; }
-    if(r.data){ showErr('dev-err','That device is already added to your business. Pair it from the customer\u2019s page.'); return; }
+    if(r.error){ showErr('dev-err', pairVerdictText({ kind: 'save-failed' })); return; }
+    if(r.data){ showErr('dev-err', pairVerdictText({ kind: 'already-added' })); return; }
     claimDeviceCode(deviceId, type).then(function(res){
       if(res.error){ showErr('dev-err', res.error); return; }
       $('dev-id').value = '';
-      showOk('dev-ok','Device added. Pair it from the customer\u2019s page.');
+      showOk('dev-ok', pairVerdictText({ kind: 'added' }));
       renderDevices();
-    }).catch(function(e){ showErr('dev-err', (e && e.message) || 'Could not add that device. Try again.'); });
+    }).catch(function(){ showErr('dev-err', pairVerdictText({ kind: 'save-failed' })); });
   });
 });
 
