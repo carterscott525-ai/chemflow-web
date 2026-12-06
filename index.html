@@ -39,6 +39,16 @@
   button.primary:active{ background:var(--teal-d); }
   button.ghost{ background:#fff; border:1px solid var(--teal); color:var(--teal); border-radius:10px; padding:10px 12px; font-size:14px; font-weight:600; }
   button.small{ padding:7px 10px; font-size:13px; }
+  /* Phase 34: the customer-page dose button starts a physical
+     device, so it is filled and prominent rather than a ghost,
+     with a >=44px touch target; its cancel partner (shown only
+     while a dose started from this page is running) is a red
+     outline button of the same size. */
+  button.dosebtn{ background:var(--teal); color:#fff; border:none; border-radius:12px; padding:14px 12px; font-size:16px; font-weight:700; min-height:48px; }
+  button.dosebtn:active{ background:var(--teal-d); }
+  button.dosebtn:disabled{ opacity:.55; }
+  button.cancelbtn{ background:#fff; border:1px solid var(--red); color:var(--red); border-radius:12px; padding:14px 12px; font-size:16px; font-weight:700; min-height:48px; }
+  button.cancelbtn:disabled{ opacity:.55; }
   nav.tabs{ position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid var(--line); display:flex; z-index:20; padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); }
   nav.tabs button{ flex:1; background:none; border:none; padding:12px 4px 14px; font-size:13px; color:var(--mut); font-weight:600; }
   nav.tabs button.active{ color:var(--teal); }
@@ -528,7 +538,8 @@
             <button class="ghost" id="btn-cd-refresh">Refresh probe data</button>
           </div>
           <div class="rowbtns hidden" id="cd-dose-row">
-            <button class="ghost" id="btn-cd-dose">Dose chlorine now</button>
+            <button class="dosebtn" id="btn-cd-dose">Dose chlorine now</button>
+            <button class="cancelbtn hidden" id="btn-cd-dose-cancel">Cancel dose</button>
           </div>
           <div class="muted" id="cd-live-status"></div>
         </div>

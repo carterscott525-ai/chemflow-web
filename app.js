@@ -4950,8 +4950,11 @@ function renderDetailLive(c){
   // section stays hidden and the detail view is exactly as before.
   detailLiveFor = null;
   detailDoseFor = null;
+  detailDoseSeconds = null;
+  stopDoseCountdown();
   $('cd-live-wrap').classList.add('hidden');
   $('cd-dose-row').classList.add('hidden');
+  $('btn-cd-dose').disabled = false;
   disarmDoseBtn();
   if(!c || !canUseDashboard(c)) return;
   if(!business || !business.device_endpoint || !c.dashboard_token) return;
@@ -4973,6 +4976,17 @@ function renderDetailLive(c){
     if(!hasProbe){
       $('cd-live-src').textContent = '';
       $('cd-live-tiles').innerHTML = '';
+      // Phase 34: a dispenser-only pool has no tiles to draw, but
+      // the live response also carries doseSeconds — fetch it (the
+      // endpoint resolves the pool by token either way) so the
+      // dose button can show the dose length before a dose starts.
+      // A failed fetch just leaves the button working as before,
+      // without the number; it never blocks dosing.
+      fetchLive(c, false, function(err, live){
+        if(detailCustomer !== c) return;
+        if(err || !live || live.error) return;
+        noteDoseSeconds(live);
+      });
       return;
     }
     fetchLive(c, false, function(err, live){
@@ -4982,6 +4996,7 @@ function renderDetailLive(c){
         $('cd-live-tiles').innerHTML = '';
         return;
       }
+      noteDoseSeconds(live);
       renderLiveTiles(live);
     });
   });
@@ -4997,6 +5012,7 @@ $('btn-cd-refresh').addEventListener('click', function(){
     if(detailCustomer !== c) return;
     if(err || !live || live.error){ $('cd-live-status').textContent = fetchTimedOut(err) ? 'Refresh timed out — try again in a couple of minutes.' : 'Refresh failed — try again in a couple of minutes.'; return; }
     if(!live.latest){ $('cd-live-status').textContent = 'No new reading — the probe hasn\u2019t reported yet.'; return; }
+    noteDoseSeconds(live);
     renderLiveTiles(live);
     $('cd-live-status').textContent = 'Updated ' + liveWhen(live.latest.time);
   });
@@ -5067,6 +5083,103 @@ $('btn-cd-pair-refresh').addEventListener('click', function(){
 // the one shared doseCustomer() helper.
 var detailDoseFor = null; // customer id the detail dose button is armed for
 var doseArmTimer = null;
+
+/* ---------------- Phase 34: dose seconds + countdown + cancel ----- */
+// The endpoint now also reports doseSeconds — the pool's standard
+// dose length in seconds — on BOTH the live-data response and the
+// dose-start response (server patch: phase34-apps-script-patch.md).
+// The detail dose button shows that number before the dose starts
+// (idle suffix + armed label), counts it down live once a dose
+// started from THIS page is running, and offers a one-tap Cancel
+// dose while it runs (the new dose=cancel endpoint action). All of
+// it is best-effort: when doseSeconds never arrives, the button
+// behaves exactly as it did before Phase 34 — no number, no
+// countdown, no cancel. Cancellation is scoped to a dose started
+// from this page session; the Office bulk-dose panel is untouched.
+var detailDoseSeconds = null; // doseSeconds known for the open customer, or null
+var doseRunTimer = null;      // 1s interval while a dose started here counts down
+var doseRunFor = null;        // customer object the countdown belongs to
+var doseRunTotal = 0;         // total seconds of the running dose
+var doseRunEndsAt = 0;        // Date.now() timestamp the running dose ends at
+var doseCancelFlight = 0;     // bumped to invalidate an in-flight cancel call
+function validDoseSeconds(v){
+  var n = (typeof v === 'string') ? parseInt(v, 10) : v;
+  if(typeof n !== 'number' || !isFinite(n)) return null;
+  n = Math.floor(n);
+  return n > 0 ? n : null;
+}
+function doseSecsText(n){
+  return n + (n === 1 ? ' second' : ' seconds');
+}
+function doseIdleLabel(){
+  return 'Dose chlorine now' + (detailDoseSeconds ? ' \u00b7 runs ' + doseSecsText(detailDoseSeconds) : '');
+}
+// A live-data response for the open customer may carry
+// doseSeconds: remember it and refresh the idle button label (an
+// armed button keeps its confirm label; a running dose keeps its
+// countdown).
+function noteDoseSeconds(live){
+  var secs = validDoseSeconds(live && live.doseSeconds);
+  if(!secs) return;
+  detailDoseSeconds = secs;
+  var btn = $('btn-cd-dose');
+  if(btn && !doseRunFor && btn.dataset.armed !== '1' && !btn.disabled) btn.textContent = doseIdleLabel();
+}
+function doseSecondsLeft(){
+  return Math.max(0, Math.round((doseRunEndsAt - Date.now()) / 1000));
+}
+function drawDoseCountdown(){
+  $('cd-live-status').textContent = 'Dosing\u2026 ' + doseSecsText(doseSecondsLeft());
+}
+// Ends the countdown UI state: clears the timer, forgets the run,
+// hides Cancel dose, and invalidates any in-flight cancel call.
+// Deliberately does NOT touch the dose button or the status line —
+// each caller writes the outcome that ended the run.
+function stopDoseCountdown(){
+  if(doseRunTimer){ clearInterval(doseRunTimer); doseRunTimer = null; }
+  doseRunFor = null;
+  doseRunTotal = 0;
+  doseRunEndsAt = 0;
+  doseCancelFlight++;
+  var cancelBtn = $('btn-cd-dose-cancel');
+  if(cancelBtn) cancelBtn.classList.add('hidden');
+}
+function startDoseCountdown(c, total){
+  stopDoseCountdown();
+  doseRunFor = c;
+  doseRunTotal = total;
+  doseRunEndsAt = Date.now() + total * 1000;
+  var btn = $('btn-cd-dose');
+  btn.disabled = true;
+  var cancelBtn = $('btn-cd-dose-cancel');
+  cancelBtn.disabled = false;
+  cancelBtn.classList.remove('hidden');
+  drawDoseCountdown();
+  doseRunTimer = setInterval(function(){
+    if(detailCustomer !== c || doseRunFor !== c){ stopDoseCountdown(); return; }
+    if(doseSecondsLeft() <= 0){
+      stopDoseCountdown();
+      var b = $('btn-cd-dose');
+      b.disabled = false;
+      b.textContent = doseIdleLabel();
+      $('cd-live-status').textContent = 'Dose finished.';
+      return;
+    }
+    drawDoseCountdown();
+  }, 1000);
+}
+function cancelDoseCustomer(c, done){
+  var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
+    'api=1&pool=' + encodeURIComponent(c.dashboard_token || '') + '&dose=cancel';
+  fetchWithTimeout(url, { credentials: 'omit', redirect: 'follow' }, 45000).then(function(r){
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }).then(function(res){
+    var ran = (res && res.ranSeconds != null) ? parseInt(res.ranSeconds, 10) : NaN;
+    if(res && res.cancelled) done({ cancelled: true, ranSeconds: (isNaN(ran) || ran < 0) ? null : ran });
+    else done({ cancelled: false, reason: (res && res.reason) || 'error' });
+  }, function(e){ done({ cancelled: false, reason: fetchTimedOut(e) ? 'timeout' : 'error' }); });
+}
 function doseReasonText(reason){
   switch(reason){
     case 'probe_offline': return 'The probe isn\u2019t connected, so dosing is blocked.';
@@ -5074,6 +5187,7 @@ function doseReasonText(reason){
     case 'probe_stuck': return 'The probe looks stuck, so dosing is blocked.';
     case 'no_dispenser': return 'No dispenser is paired to this pool.';
     case 'locked': return 'A dose was just started for this pool — wait a few minutes.';
+    case 'not_running': return 'No dose is running for this pool right now.';
     case 'timeout': return 'Dosing timed out — it may or may not have started. Check this pool before re-dosing.';
     default: return 'Dosing didn\u2019t start — try again.';
   }
@@ -5085,23 +5199,30 @@ function doseCustomer(c, done){
     if(!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   }).then(function(res){
-    if(res && res.dosed) done({ dosed: true });
+    // Phase 34: doseSeconds rides along on a successful start so
+    // the detail button can count the dose down. The bulk-dose
+    // panel reads only dosed/reason, so it is unaffected.
+    if(res && res.dosed) done({ dosed: true, doseSeconds: validDoseSeconds(res.doseSeconds) });
     else done({ dosed: false, reason: (res && res.reason) || 'error' });
   }, function(e){ done({ dosed: false, reason: fetchTimedOut(e) ? 'timeout' : 'error' }); });
 }
 function disarmDoseBtn(){
   var btn = $('btn-cd-dose');
   if(doseArmTimer){ clearTimeout(doseArmTimer); doseArmTimer = null; }
-  if(btn){ btn.dataset.armed = ''; if(!btn.disabled) btn.textContent = 'Dose chlorine now'; }
+  if(btn){ btn.dataset.armed = ''; if(!btn.disabled) btn.textContent = doseIdleLabel(); }
 }
-$('btn-cd-dose').addEventListener('click', function(){
+function doseBtnTapped(){
   var c = detailCustomer;
   if(!c || detailDoseFor !== c.id) return;
+  if(doseRunFor) return; // a dose started from this page is still counting down
   var btn = $('btn-cd-dose');
   if(btn.dataset.armed !== '1'){
-    // First tap only arms the button — dosing is physical.
+    // First tap only arms the button — dosing is physical. Phase
+    // 34: when the dose length is known, the confirm tap says so.
     btn.dataset.armed = '1';
-    btn.textContent = 'Tap again to confirm dosing';
+    btn.textContent = detailDoseSeconds
+      ? 'Tap again to dose for ' + doseSecsText(detailDoseSeconds)
+      : 'Tap again to confirm dosing';
     doseArmTimer = setTimeout(disarmDoseBtn, 5000);
     return;
   }
@@ -5109,14 +5230,69 @@ $('btn-cd-dose').addEventListener('click', function(){
   btn.disabled = true;
   $('cd-live-status').textContent = 'Starting dose\u2026';
   doseCustomer(c, function(res){
+    if(res.dosed){
+      // Phase 34: prefer the start response's own doseSeconds,
+      // fall back to the live-data value; with neither, the dose
+      // runs with no countdown/cancel, exactly as before.
+      var secs = res.doseSeconds || detailDoseSeconds;
+      if(secs && detailCustomer === c){
+        detailDoseSeconds = secs;
+        startDoseCountdown(c, secs);
+        return;
+      }
+      btn.disabled = false;
+      btn.textContent = doseIdleLabel();
+      if(detailCustomer !== c) return;
+      $('cd-live-status').textContent = 'Dose started — running for this pool\u2019s standard time.';
+      return;
+    }
     btn.disabled = false;
-    btn.textContent = 'Dose chlorine now';
+    btn.textContent = doseIdleLabel();
     if(detailCustomer !== c) return;
-    $('cd-live-status').textContent = res.dosed
-      ? 'Dose started — running for this pool\u2019s standard time.'
-      : doseReasonText(res.reason);
+    $('cd-live-status').textContent = doseReasonText(res.reason);
   });
-});
+}
+$('btn-cd-dose').addEventListener('click', doseBtnTapped);
+// Phase 34: cancelling is the safe direction, so Cancel dose is a
+// single immediate tap (no arm step) — it stops the dispenser via
+// the endpoint's dose=cancel action. Scoped to a dose started from
+// this page session (the countdown is what makes it visible).
+function doseCancelTapped(){
+  var c = detailCustomer;
+  if(!c || !doseRunFor || doseRunFor !== c) return;
+  var flight = ++doseCancelFlight;
+  var btn = $('btn-cd-dose');
+  var cancelBtn = $('btn-cd-dose-cancel');
+  btn.disabled = true;
+  cancelBtn.disabled = true;
+  $('cd-live-status').textContent = 'Cancelling dose\u2026';
+  cancelDoseCustomer(c, function(res){
+    if(flight !== doseCancelFlight) return;
+    if(detailCustomer !== c || doseRunFor !== c) return; // page moved on; the countdown guard cleans up
+    if(res.cancelled){
+      var ran = (res.ranSeconds != null) ? res.ranSeconds : (doseRunTotal - doseSecondsLeft());
+      stopDoseCountdown();
+      btn.disabled = false;
+      btn.textContent = doseIdleLabel();
+      $('cd-live-status').textContent = 'Dose cancelled after ' + doseSecsText(ran) + '.';
+      return;
+    }
+    if(res.reason === 'not_running'){
+      // The server says nothing is running — believe it and reset
+      // rather than keep counting down a dose that is not on.
+      stopDoseCountdown();
+      btn.disabled = false;
+      btn.textContent = doseIdleLabel();
+      $('cd-live-status').textContent = doseReasonText('not_running');
+      return;
+    }
+    // Any other failure: the dose may still be running, so the
+    // countdown keeps going and Cancel dose stays available.
+    cancelBtn.disabled = false;
+    $('cd-live-status').textContent = doseReasonText(res.reason);
+  });
+}
+$('btn-cd-dose-cancel').addEventListener('click', doseCancelTapped);
 
 /* ----- multi-select dosing panel (Office view, Phase 14) ----- */
 // Lists every customer with a dispenser paired that this viewer
