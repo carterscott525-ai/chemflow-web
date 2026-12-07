@@ -4383,18 +4383,15 @@ function openCustomerDetail(c){
     (c.email ? '<div class="muted">' + esc(c.email) + '</div>' : '') +
     '<div id="cd-duejobs"></div>' +
     (contactBtns ? '<div class="rowbtns">' + contactBtns + '</div>' : '') +
-    // Phase 36: the contact card's owner button is the big
-    // mark-as-serviced shortcut now (editing lives in the header).
-    (me.role === 'owner' ? '<div class="rowbtns"><button class="ghost" id="btn-cd-mark-big">Mark as serviced</button></div>' : '');
-  // Phase 36: the big button runs the existing Phase 13 flow for
-  // whatever date sits in the mark card (today unless the employer
-  // picked another day there) and brings that card into view, so
-  // the outcome reads where it renders (cd-mark-ok / cd-mark-err).
-  var markBigBtn = $('btn-cd-mark-big');
-  if(markBigBtn) markBigBtn.addEventListener('click', function(){
-    markServiced();
-    $('cd-mark-card').scrollIntoView();
-  });
+    // Phase 37: the contact card's big owner button starts the
+    // standard check-in flow (Carter's correction, 2026-12-06 —
+    // it supersedes Phase 36's mark-as-serviced shortcut; the
+    // Phase 13 mark card further down keeps mark-as-serviced as
+    // a tool, it just isn't the big button anymore).
+    (me.role === 'owner' ? '<div class="rowbtns"><button class="ghost" id="btn-cd-checkin-big">Check in</button></div>' : '');
+  // Phase 37: wire the big Check in button and reflect a visit
+  // already open for today on its label (see wireDetailCheckinButton).
+  wireDetailCheckinButton(c);
   renderDetailDueItems(c);
   renderDetailBodies();
   renderDetailCalc(c);
@@ -4409,6 +4406,66 @@ function openCustomerDetail(c){
 $('btn-back-routes').addEventListener('click', function(){ detailCustomer = null; showTab('route'); });
 // Phase 36: the header Edit button shares the one edit path.
 $('btn-cd-edit-top').addEventListener('click', function(){ openCustomerEdit(detailCustomer); });
+
+/* ---------------- Phase 37: detail big Check in button ---------------- */
+// The contact card's big owner button (btn-cd-checkin-big) starts
+// the STANDARD check-in flow for the open customer — the exact
+// openCheckin() a route-stop tap uses (and the detail's own
+// calculator shortcut already calls). openCheckin resumes a visit
+// that is already open (the server row handed in via the payload,
+// or the local open-visit record it checks itself) and otherwise
+// opens the check-in view, whose own Check In button creates the
+// visit via doCheckin: one tap records the time (+ GPS if the
+// phone offers it), nothing else is required, and the visit is
+// credited to the signed-in membership (me.id) — for the employer
+// tapping here, their own membership, exactly like any check-in.
+// Pure label decision (exercised in Node): an open visit for
+// today turns the label into "Continue visit", mirroring how a
+// route stop reflects its open visit ("Checked in · <time>" +
+// Add details) instead of offering a fresh Check In.
+function detailCheckinLabel(hasOpenVisit){
+  return hasOpenVisit ? 'Continue visit' : 'Check in';
+}
+// Pure payload builder (exercised in Node): the route-payload
+// shape openCheckin reads — the server's open visit for this
+// customer (when the lookup below found one) keyed by customer
+// id; openCheckin still falls back to the local open-visit
+// record on its own, so an empty map is the pre-lookup state,
+// never a wrong one.
+function detailCheckinPayload(customer, openRow){
+  var payload = { openVisits: {}, lastByCust: {}, templateSteps: (template && template.steps) || DEFAULT_STEPS };
+  if(openRow) payload.openVisits[customer.id] = openRow;
+  return payload;
+}
+var cdCheckinOpenRow = null; // server open visit found for detailCustomer
+function wireDetailCheckinButton(c){
+  var btn = $('btn-cd-checkin-big');
+  if(!btn) return; // techs never render the button (owner gate above)
+  cdCheckinOpenRow = null;
+  btn.textContent = detailCheckinLabel(!!localOpenMap()[c.id]);
+  btn.addEventListener('click', function(){
+    openCheckin(c, detailCheckinPayload(c, cdCheckinOpenRow));
+  });
+  if(!navigator.onLine) return;
+  // The same day-bounded open-visit lookup markServiced uses:
+  // today's visits for this customer; an unfinished one is the
+  // open visit the route would resume.
+  var dayStart = new Date(); dayStart.setHours(0, 0, 0, 0);
+  var dayEnd = new Date(dayStart); dayEnd.setDate(dayEnd.getDate() + 1);
+  sb.from('visits').select('*')
+    .eq('customer_id', c.id)
+    .gte('started_at', dayStart.toISOString()).lt('started_at', dayEnd.toISOString())
+    .order('started_at', { ascending: false })
+    .then(function(r){
+      if(detailCustomer !== c) return; // detail moved on while loading
+      var open = null;
+      ((r && r.data) || []).forEach(function(v){ if(!open && !v.finished_at) open = v; });
+      if(!open) return;
+      cdCheckinOpenRow = open;
+      var b = $('btn-cd-checkin-big');
+      if(b) b.textContent = detailCheckinLabel(true);
+    }).catch(function(){ /* label stays "Check in"; openCheckin still checks the local record */ });
+}
 // Phase 25: the same by-name due list as the route stop cards
 // (due jobs + due equipment cleaning), at the top of the customer
 // detail. Job scope mirrors the route: a tech sees jobs assigned

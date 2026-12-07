@@ -197,6 +197,25 @@ function mergeData(base, live, days) {
   var notifs = ((live && live.notifications) || []).concat(serviceNotifs)
     .sort(function (a, b) { return (b.time || 0) - (a.time || 0); })
     .slice(0, 20);
+  // Phase 37: the photo strip's visit list. manual.visits (tests
+  // above) only carries visits that recorded chemistry, so a
+  // photo-only visit — photos taken, no readings logged, which the
+  // one-tap rule makes entirely normal — would never reach the
+  // strip even though its photos are in the customer's data.
+  // recentVisits carries EVERY completed visit, photoPaths
+  // included, so merge in any path not already covered, kept
+  // under the visit's own time so the strip groups it by its
+  // visit date; the merged list stays newest-first.
+  var photoVisits = tests.map(function (t) { return { time: t.time, photoPaths: t.photoPaths || [] }; });
+  var seenPaths = {};
+  photoVisits.forEach(function (v) { v.photoPaths.forEach(function (p) { seenPaths[p] = true; }); });
+  recentVisits.forEach(function (v) {
+    var fresh = (v.photoPaths || []).filter(function (p) { return !seenPaths[p]; });
+    if (!fresh.length) return;
+    fresh.forEach(function (p) { seenPaths[p] = true; });
+    photoVisits.push({ time: v.time, photoPaths: fresh });
+  });
+  photoVisits.sort(function (a, b) { return (b.time || 0) - (a.time || 0); });
   return {
     pool: { customer: cust.name, address: cust.address, serviceDay: cust.service_day,
             technician: cust.technician,
@@ -206,6 +225,7 @@ function mergeData(base, live, days) {
     latest: (live && live.latest) || {},
     readings: (live && live.readings) || [],
     tests: tests,
+    photoVisits: photoVisits,
     lastTest: lastTest,
     notifications: notifs,
     days: days,
@@ -382,8 +402,14 @@ function render(d) {
       tb.appendChild(tr);
     });
     tw.appendChild(tb); tc.appendChild(tw);
-    loadPhotoStrip(tc, rows);
   }
+  // Phase 37: feed the strip the merged photoVisits (chemistry
+  // visits + photo-only completed visits), not just the test
+  // rows — a visit with photos but no readings has no row in the
+  // table, and a photo-only period has no table at all. The call
+  // sits outside the table branch so photos render either way;
+  // with no photos it appends nothing.
+  loadPhotoStrip(tc, (d.photoVisits && d.photoVisits.length) ? d.photoVisits : rows);
   app.appendChild(tc);
 
   // Notifications
