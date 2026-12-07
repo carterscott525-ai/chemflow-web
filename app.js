@@ -5681,6 +5681,12 @@ function drawProbeAlerts(){
 //       feed items with the same badge; tapping one opens the
 //       customer, where the due-job banner sits at the top.
 //       Owners get no per-job items (Office/Reports oversight).
+//   (e) Tech visit notes (Phase 38) — noteNotifItems below turns
+//       recent visits carrying a note written on a TECH's visit
+//       into feed items for the OWNER only (the loader is gated
+//       to owners, so techs never see them). Derived from the
+//       visits row itself, so a note saved offline notifies as
+//       soon as it syncs — no save-path hook to miss.
 //   (b) Service due / overdue — computed here from customers +
 //       visits. A pool's due date D is the most recent date
 //       ≤ today whose weekday is the customer's service_day
@@ -6274,6 +6280,113 @@ function jobFeedItem(ji){
   };
 }
 
+/* ---------------- Phase 38: tech visit notes notify the owner ----
+   Carter (2026-12-07): when a TECHNICIAN leaves a note on a
+   check-in/visit, the EMPLOYER gets notified. The feed is fully
+   derived (Phase 10 header), so this follows the Phase 27 jobs
+   pattern — a pure generator + an owner-gated loader + a display
+   mapper — rather than a stored notifications table (none exists
+   for the in-app feed; visit_notifications is the service-role
+   email guard, unrelated).
+   Derivation source: the visits row itself. A visit's note lives
+   in visits.notes and its author is visits.tech_id (set to the
+   check-in profile in doCheckin). Because the item is derived
+   from the persisted row at feed-build time, EVERY path that
+   lands the note server-side produces it — the online Save
+   Details / Check Out flush (saveDetailsOnline) and the offline
+   queue replay (flushQueue → saveDetailsOnline) alike — with no
+   hook in the save path to miss or double-fire.
+   Dedupe on content change rides the seen set: the item id is
+   'note:<visit id>:<hash of the note text>'. Re-saving an
+   unchanged note reproduces the same id, which the owner has
+   already seen, so it never re-badges; editing the note mints a
+   new id and notifies again; clearing the note removes the item
+   entirely. The owner's own notes never appear: the generator
+   drops visits whose author profile is an owner, and the loader
+   runs only for owners, so techs never see note items at all. */
+// Pure: stable short hash of the note text (djb2, base36) — the
+// content half of the feed item's id.
+function noteTextHash(text){
+  var h = 5381, s = String(text == null ? '' : text);
+  for(var i = 0; i < s.length; i++){ h = ((h << 5) + h + s.charCodeAt(i)) | 0; }
+  return (h >>> 0).toString(36);
+}
+// Pure: one-line preview of a note for the feed (whitespace
+// collapsed, capped with an ellipsis).
+function notePreviewText(note, max){
+  var s = String(note == null ? '' : note).replace(/\s+/g, ' ').trim();
+  var cap = max || 90;
+  return s.length > cap ? s.slice(0, cap - 1) + '…' : s;
+}
+// Pure (exercised in Node): recent visits whose saved note was
+// left on a TECH's visit become owner notifications. Skips:
+// empty/whitespace notes, visits with no tech_id, visits whose
+// author profile is unknown or an owner, and visits older than
+// the window. Attribution is the visit's tech (visits.tech_id).
+function noteNotifItems(opts){
+  opts = opts || {};
+  var nowMs = opts.nowMs != null ? opts.nowMs : Date.now();
+  var windowMs = (opts.windowDays || 30) * 86400000;
+  var profiles = opts.profilesById || {};
+  var items = [];
+  (opts.visits || []).forEach(function(v){
+    if(!v || !v.id || !v.tech_id) return;
+    var note = (v.notes == null ? '' : String(v.notes)).trim();
+    if(!note) return;
+    var author = profiles[v.tech_id];
+    if(!author || author.role === 'owner') return;
+    var t = v.started_at ? Date.parse(v.started_at) : NaN;
+    var time = isNaN(t) ? 0 : t;
+    if(time && (nowMs - time) > windowMs) return;
+    items.push({
+      id: 'note:' + v.id + ':' + noteTextHash(note),
+      visitId: v.id, customerId: v.customer_id,
+      customerName: (opts.customerNames && opts.customerNames[v.customer_id]) || 'A customer',
+      techId: v.tech_id,
+      techName: author.name || author.email || 'A tech',
+      note: note, time: time
+    });
+  });
+  return items;
+}
+// ONE query for the feed (recent noted visits) — never per-item,
+// and OWNER ONLY: techs get null, so note items are never built
+// on a tech's device. Any failure degrades to null so the rest
+// of the feed still builds (coverage/jobs precedent).
+function loadNoteNotifData(){
+  if(!me || me.role !== 'owner') return Promise.resolve(null);
+  var since = new Date(Date.now() - 30 * 86400000).toISOString();
+  return sb.from('visits').select('id, customer_id, tech_id, notes, started_at')
+    .eq('business_id', me.business_id)
+    .not('notes', 'is', null)
+    .gte('started_at', since)
+    .order('started_at', { ascending: false })
+    .limit(100)
+    .then(function(r){
+      if(!r || r.error) return null;
+      var profilesById = {};
+      Object.keys(profilesMap).forEach(function(id){ profilesById[id] = profilesMap[id]; });
+      var customerNames = {};
+      customersCache.forEach(function(c){ customerNames[c.id] = c.name; });
+      return { visits: r.data || [], profilesById: profilesById, customerNames: customerNames };
+    }, function(){ return null; })
+    .catch(function(){ return null; });
+}
+// Feed-item text for one note item (display only; the pure
+// generator above decides presence and ids). Tapping the row
+// opens the customer — the standard feed path (no gotoCoverage).
+function noteFeedItem(ni){
+  var cust = customersCache.filter(function(x){ return x.id === ni.customerId; })[0]
+    || { id: ni.customerId, name: ni.customerName };
+  return {
+    id: ni.id, customerId: ni.customerId, customer: cust, kind: 'note',
+    time: ni.time,
+    line1: ni.techName + ' left a note on ' + cust.name + '’s visit',
+    line2: '“' + notePreviewText(ni.note) + '”' + (ni.time ? ' · ' + liveWhen(ni.time) : ''),
+    chip: 'Note', chipWarn: false
+  };
+}
+
 function refreshNotifications(){
   if(!me) return Promise.resolve();
   var visible = customersCache.filter(function(c){ return c.active !== false && canUseDashboard(c); });
@@ -6299,7 +6412,7 @@ function refreshNotifications(){
   // visitLookbackDays).
   var start = new Date(); start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - visitLookbackDays([customersCache]));
-  var finish = function(visits, reminderData, covData, jobData){
+  var finish = function(visits, reminderData, covData, jobData, noteData){
     var byCust = {};
     (visits || []).forEach(function(v){
       if(!v.finished_at) return; // completed = check-out finished (route view's rule)
@@ -6348,6 +6461,16 @@ function refreshNotifications(){
         customerNames: jobCustNames, todayKey: dateKey()
       }).forEach(function(ji){ items.push(jobFeedItem(ji)); });
     }
+    // Phase 38: notes a tech left on visits join the feed for
+    // the OWNER only — loadNoteNotifData is null for techs, so a
+    // tech never sees note items (their own or another tech's).
+    if(noteData){
+      noteNotifItems({
+        visits: noteData.visits, profilesById: noteData.profilesById,
+        customerNames: noteData.customerNames,
+        nowMs: now.getTime(), windowDays: 30
+      }).forEach(function(ni){ items.push(noteFeedItem(ni)); });
+    }
     items.sort(function(a, b){ return b.time - a.time; });
     notifFeed = items;
     notifFeedBuilt = true;
@@ -6360,8 +6483,9 @@ function refreshNotifications(){
       .then(function(r){ return r.data || []; }, function(){ return []; }),
     loadQuoteReminderData(),
     loadCoverageNotifData(),
-    loadJobNotifData()
-  ]).then(function(res){ finish(res[0], res[1], res[2], res[3]); });
+    loadJobNotifData(),
+    loadNoteNotifData()
+  ]).then(function(res){ finish(res[0], res[1], res[2], res[3], res[4]); });
 }
 function drawNotifFeed(){
   var el = $('notif-feed');
