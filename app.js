@@ -4342,6 +4342,17 @@ function renderReports(){
 }
 
 /* ---------------- customer detail ---------------- */
+// Phase 36: the ONE edit path for the customer detail. The
+// header-row Edit button (btn-cd-edit-top, static markup in
+// index.html) funnels through here — the exact behavior the old
+// in-card "Edit customer" button had. Owner-only in effect: the
+// header button is only unhidden for owners (openCustomerDetail).
+function openCustomerEdit(c){
+  if(!c) return;
+  fillCustomerForm(c);
+  showTab('route');
+  $('cust-form-card').scrollIntoView();
+}
 function openCustomerDetail(c){
   detailCustomer = c;
   stopMapWatch();
@@ -4350,6 +4361,9 @@ function openCustomerDetail(c){
   $('tab-customer').classList.remove('hidden');
   document.querySelectorAll('nav.tabs button').forEach(function(b){ b.classList.remove('active'); });
   $('cd-name').textContent = c.name;
+  // Phase 36: the header Edit button is owner-only, gated exactly
+  // like the mark-as-serviced card (and the button it replaced).
+  $('btn-cd-edit-top').classList.toggle('hidden', me.role !== 'owner');
   // Phase 14: contact actions live here (the fields are the
   // customers.phone / customers.email columns the form writes).
   // Each button renders only when its data exists; Directions
@@ -4369,12 +4383,17 @@ function openCustomerDetail(c){
     (c.email ? '<div class="muted">' + esc(c.email) + '</div>' : '') +
     '<div id="cd-duejobs"></div>' +
     (contactBtns ? '<div class="rowbtns">' + contactBtns + '</div>' : '') +
-    (me.role === 'owner' ? '<div class="rowbtns"><button class="ghost" id="cd-edit-btn">Edit customer</button></div>' : '');
-  var editBtn = $('cd-edit-btn');
-  if(editBtn) editBtn.addEventListener('click', function(){
-    fillCustomerForm(c);
-    showTab('route');
-    $('cust-form-card').scrollIntoView();
+    // Phase 36: the contact card's owner button is the big
+    // mark-as-serviced shortcut now (editing lives in the header).
+    (me.role === 'owner' ? '<div class="rowbtns"><button class="ghost" id="btn-cd-mark-big">Mark as serviced</button></div>' : '');
+  // Phase 36: the big button runs the existing Phase 13 flow for
+  // whatever date sits in the mark card (today unless the employer
+  // picked another day there) and brings that card into view, so
+  // the outcome reads where it renders (cd-mark-ok / cd-mark-err).
+  var markBigBtn = $('btn-cd-mark-big');
+  if(markBigBtn) markBigBtn.addEventListener('click', function(){
+    markServiced();
+    $('cd-mark-card').scrollIntoView();
   });
   renderDetailDueItems(c);
   renderDetailBodies();
@@ -4388,6 +4407,8 @@ function openCustomerDetail(c){
   window.scrollTo(0, 0);
 }
 $('btn-back-routes').addEventListener('click', function(){ detailCustomer = null; showTab('route'); });
+// Phase 36: the header Edit button shares the one edit path.
+$('btn-cd-edit-top').addEventListener('click', function(){ openCustomerEdit(detailCustomer); });
 // Phase 25: the same by-name due list as the route stop cards
 // (due jobs + due equipment cleaning), at the top of the customer
 // detail. Job scope mirrors the route: a tech sees jobs assigned

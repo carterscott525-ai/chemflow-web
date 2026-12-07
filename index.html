@@ -515,7 +515,10 @@
     <!-- CUSTOMER DETAIL -->
     <div id="tab-customer" class="hidden">
       <button class="ghost small" id="btn-back-routes">← Back</button>
-      <h2 class="viewtitle" id="cd-name" style="margin-top:10px;">Customer</h2>
+      <div style="display:flex; align-items:flex-start; justify-content:space-between; gap:10px;">
+        <h2 class="viewtitle" id="cd-name" style="margin-top:10px;">Customer</h2>
+        <button class="ghost small hidden" id="btn-cd-edit-top" style="margin-top:10px;">Edit</button>
+      </div>
       <div class="card" id="cd-info"></div>
       <div class="card" id="cd-dash-card">
         <h3>Customer dashboard</h3>
