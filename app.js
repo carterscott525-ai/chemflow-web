@@ -720,7 +720,7 @@ function showTab(name){
     Array.prototype.forEach.call(document.querySelectorAll('.owner-card'), function(el){
       el.classList.toggle('hidden', !isOwner);
     });
-    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); }
+    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); }
     renderDevices();
     renderQuoteReminders();
   }
@@ -6600,6 +6600,363 @@ function noteFeedItem(ni){
   };
 }
 
+/* ---------------- Phase 41: custom alerts engine ----------------
+   Pool Brain parity item 2 (Carter, 2026-12-08): the OWNER
+   defines alert rules in Settings → Custom alerts, and crossings
+   join the owner's Notifications feed. Same architecture as
+   Phase 38 — a pure generator + an owner-gated loader + a
+   display mapper on top of the derived feed — rather than a
+   stored notifications table. Rules live in alert_rules
+   (phase41.sql, owner-only RLS: technicians get no policy at
+   all, and this loader never even queries for them).
+   Dedupe rides the seen set, so ids are STATE keys, never
+   "today": an unchanged condition reproduces the same id every
+   day and never re-badges; only a materially new occurrence (a
+   new visit, a new quote, a new due date, a quote moving
+   draft → sent) mints a new id.
+     pool_overdue  alert:<rule>:overdue:<customer>:<due date>
+     long/short/late  alert:<rule>:visit:<visit id>
+     quote_aging   alert:<rule>:quote:<quote id>:<status>
+   Evaluation window is the last 30 days (the loader bounds its
+   queries; the generators enforce the same window so the rule
+   holds wherever the data came from). */
+var ALERT_RULE_TYPES = [
+  { type: 'pool_overdue', label: 'Pool overdue', unit: 'days', def: 3 },
+  { type: 'long_visit', label: 'Long visit', unit: 'minutes', def: 60 },
+  { type: 'short_visit', label: 'Short visit', unit: 'minutes', def: 10 },
+  { type: 'late_arrival', label: 'Late check-in', unit: 'time', def: 600 },
+  { type: 'quote_aging', label: 'Quote waiting', unit: 'days', def: 7 }
+];
+function alertRuleTypeMeta(type){
+  for(var i = 0; i < ALERT_RULE_TYPES.length; i++)
+    if(ALERT_RULE_TYPES[i].type === type) return ALERT_RULE_TYPES[i];
+  return null;
+}
+// Pure: the threshold in words, per the type's unit. late_arrival
+// stores minutes after midnight, so it reads as a clock time.
+function alertThresholdText(rule){
+  var meta = rule && alertRuleTypeMeta(rule.type);
+  var t = Number(rule && rule.threshold);
+  if(!meta || !isFinite(t)) return '';
+  if(meta.unit === 'time') return fmtClockMinutes(t);
+  if(meta.unit === 'minutes') return t + (t === 1 ? ' minute' : ' minutes');
+  return t + (t === 1 ? ' day' : ' days');
+}
+// Pure: one-line description of a rule, for the Settings list.
+function alertRuleLabel(rule){
+  var meta = rule && alertRuleTypeMeta(rule.type);
+  if(!meta) return 'Alert';
+  var txt = alertThresholdText(rule);
+  if(rule.type === 'pool_overdue') return 'Pool overdue by more than ' + txt;
+  if(rule.type === 'long_visit') return 'Visit longer than ' + txt;
+  if(rule.type === 'short_visit') return 'Visit shorter than ' + txt;
+  if(rule.type === 'late_arrival') return 'Check-in after ' + txt;
+  if(rule.type === 'quote_aging') return 'Quote waiting more than ' + txt;
+  return meta.label;
+}
+// Pure: the insert payload for a new rule (Settings → Add).
+function alertRuleRow(businessId, profileId, type, threshold){
+  return { business_id: businessId, created_by: profileId, type: type, threshold: threshold, enabled: true };
+}
+// Pure: 'HH:MM' from the time input → minutes after midnight.
+function alertTimeToMinutes(v){
+  var m = /^(\d{1,2}):(\d{2})$/.exec(String(v == null ? '' : v).trim());
+  if(!m) return null;
+  var mins = Number(m[1]) * 60 + Number(m[2]);
+  return (mins >= 0 && mins < 1440) ? mins : null;
+}
+// Pure: minutes after midnight → 'HH:MM' for the time input.
+function alertMinutesToTime(mins){
+  var t = Math.max(0, Math.min(1439, Math.round(Number(mins) || 0)));
+  var h = Math.floor(t / 60), m = t % 60;
+  return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+}
+// Pure: pool_overdue items for one rule. The due picture is the
+// app's own — serviceItemFor decides due/overdue and the
+// [D, D+6] cover window from the customer's completed-visit
+// date keys (built here from the same visits the loader
+// fetched); the rule only adds "…and more than N days past".
+// The id carries the due date, so the same occurrence stays
+// seen while a new due date is a new item.
+function alertOverdueItems(rule, data){
+  var now = new Date(data.nowMs);
+  var byCust = {};
+  (data.visits || []).forEach(function(v){
+    if(!v || !v.finished_at || !v.started_at) return;
+    var t = Date.parse(v.started_at);
+    if(isNaN(t)) return;
+    (byCust[v.customer_id] = byCust[v.customer_id] || []).push(dateKeyOf(new Date(t)));
+  });
+  var out = [];
+  (data.customers || []).forEach(function(c){
+    if(!c || !c.service_day) return;
+    var it = serviceItemFor(c, byCust[c.id] || [], now);
+    if(!it || it.kind !== 'overdue') return;
+    var daysOver = daysBetween(new Date(it.time), now);
+    if(!(daysOver > Number(rule.threshold))) return;
+    var custName = c.name || (data.customerNames || {})[c.id] || 'A customer';
+    out.push({
+      id: 'alert:' + rule.id + ':overdue:' + c.id + ':' + dateKeyOf(new Date(it.time)),
+      ruleId: rule.id, type: rule.type, customerId: c.id, customerName: custName,
+      time: it.time,
+      line1: custName + ' is ' + daysOver + (daysOver === 1 ? ' day' : ' days') + ' overdue for service',
+      line2: 'Was due ' + fmtServiceDate(dateKeyOf(new Date(it.time))) + ' · your alert is set to more than ' + alertThresholdText(rule),
+      chip: 'Overdue alert'
+    });
+  });
+  return out;
+}
+// Pure: the three visit rules for one rule. long/short judge
+// COMPLETED visits (finished_at set, the app's completion rule)
+// by their duration; late_arrival judges the check-in time of
+// day itself, finished or not — a late start is the event. One
+// item per crossing visit, id keyed by the visit.
+function alertVisitItems(rule, data){
+  var out = [];
+  var names = data.customerNames || {};
+  var profiles = data.profilesById || {};
+  var windowMs = (data.windowDays || 30) * 86400000;
+  var thr = Number(rule.threshold);
+  (data.visits || []).forEach(function(v){
+    if(!v || !v.id || !v.started_at) return;
+    var startMs = Date.parse(v.started_at);
+    if(isNaN(startMs)) return;
+    if(data.nowMs - startMs > windowMs) return;
+    var tech = profiles[v.tech_id];
+    var techName = tech ? (tech.name || tech.email || 'A tech') : 'A tech';
+    var custName = names[v.customer_id] || 'A customer';
+    if(rule.type === 'late_arrival'){
+      var mins = minutesOfDay(v.started_at);
+      if(mins == null || !(mins > thr)) return;
+      out.push({
+        id: 'alert:' + rule.id + ':visit:' + v.id,
+        ruleId: rule.id, type: rule.type, customerId: v.customer_id, customerName: custName,
+        time: startMs,
+        line1: techName + ' checked in late at ' + custName,
+        line2: 'Checked in at ' + fmtClockMinutes(mins) + ' · your alert is set to after ' + fmtClockMinutes(thr) + ' · ' + liveWhen(startMs),
+        chip: 'Late check-in'
+      });
+      return;
+    }
+    if(!v.finished_at) return;
+    var finMs = Date.parse(v.finished_at);
+    if(isNaN(finMs) || finMs < startMs) return;
+    var dur = (finMs - startMs) / 60000;
+    var isLong = rule.type === 'long_visit';
+    if(isLong && !(dur > thr)) return;
+    if(!isLong && !(dur < thr)) return;
+    out.push({
+      id: 'alert:' + rule.id + ':visit:' + v.id,
+      ruleId: rule.id, type: rule.type, customerId: v.customer_id, customerName: custName,
+      time: startMs,
+      line1: (isLong ? 'Long visit at ' : 'Short visit at ') + custName,
+      line2: techName + ' · the visit ran ' + fmtDurationMinutes(dur) + ' · your alert is set to ' +
+        (isLong ? 'longer than ' : 'shorter than ') + alertThresholdText(rule) + ' · ' + liveWhen(startMs),
+      chip: isLong ? 'Long visit' : 'Short visit'
+    });
+  });
+  return out;
+}
+// Pure: quote_aging items for one rule. A quote is "waiting"
+// while it sits unapproved in the app's own working statuses —
+// 'draft' or 'sent' (quotes.status: draft/sent/approved/
+// declined; there is no separate pending status). Age is whole
+// days since the quote was created. The id carries the status,
+// so draft → sent re-notifies once (a real state change) and
+// approval/decline removes the item entirely.
+var ALERT_QUOTE_WAITING = { draft: true, sent: true };
+function alertQuoteItems(rule, data){
+  var out = [];
+  var names = data.customerNames || {};
+  var windowMs = (data.windowDays || 30) * 86400000;
+  var today = dayStartOf(new Date(data.nowMs));
+  (data.quotes || []).forEach(function(q){
+    if(!q || !q.id || !ALERT_QUOTE_WAITING[q.status]) return;
+    var created = q.created_at ? Date.parse(q.created_at) : NaN;
+    if(isNaN(created)) return;
+    if(data.nowMs - created > windowMs) return;
+    var age = daysBetween(new Date(created), today);
+    if(!(age > Number(rule.threshold))) return;
+    var custName = names[q.customer_id] || 'A customer';
+    out.push({
+      id: 'alert:' + rule.id + ':quote:' + q.id + ':' + q.status,
+      ruleId: rule.id, type: rule.type, customerId: q.customer_id, customerName: custName,
+      time: created,
+      line1: 'Quote for ' + custName + ' has been waiting ' + age + (age === 1 ? ' day' : ' days'),
+      line2: '“' + (q.title || 'Quote') + '”' + (q.amount != null ? ' · ' + money(q.amount) : '') +
+        ' · still ' + q.status + ' · your alert is set to more than ' + alertThresholdText(rule),
+      chip: 'Quote waiting'
+    });
+  });
+  return out;
+}
+// Pure dispatcher: one rule + the loaded data → its raw alert
+// items. Unknown types, disabled rules and non-numeric
+// thresholds produce nothing.
+function alertItemsForRule(rule, data){
+  if(!rule || !rule.id || rule.enabled === false) return [];
+  if(!alertRuleTypeMeta(rule.type)) return [];
+  if(!isFinite(Number(rule.threshold))) return [];
+  data = data || {};
+  var d = {
+    customers: data.customers || [], visits: data.visits || [], quotes: data.quotes || [],
+    profilesById: data.profilesById || {}, customerNames: data.customerNames || {},
+    nowMs: data.nowMs != null ? data.nowMs : Date.now(), windowDays: data.windowDays || 30
+  };
+  if(rule.type === 'pool_overdue') return alertOverdueItems(rule, d);
+  if(rule.type === 'quote_aging') return alertQuoteItems(rule, d);
+  return alertVisitItems(rule, d);
+}
+// Bounded queries for the feed — never per-rule, and OWNER
+// ONLY: techs get null, so alert items are never built on a
+// tech's device (the Phase 38 gate). The visits/quotes queries
+// run only when an enabled rule needs them. Any failure —
+// including phase41.sql not applied yet — degrades to null so
+// the rest of the feed still builds.
+function loadAlertData(){
+  if(!me || me.role !== 'owner') return Promise.resolve(null);
+  return sb.from('alert_rules').select('*').eq('business_id', me.business_id).eq('enabled', true)
+    .then(function(r){
+      if(!r || r.error) return null;
+      var rules = r.data || [];
+      if(!rules.length) return { rules: [], visits: [], quotes: [], profilesById: {}, customerNames: {} };
+      var needVisits = rules.some(function(x){ return x.type !== 'quote_aging'; });
+      var needQuotes = rules.some(function(x){ return x.type === 'quote_aging'; });
+      var since = new Date(Date.now() - 30 * 86400000).toISOString();
+      var visitsP = needVisits
+        ? sb.from('visits').select('id, customer_id, tech_id, started_at, finished_at')
+            .eq('business_id', me.business_id).gte('started_at', since)
+            .order('started_at', { ascending: false }).limit(200)
+            .then(function(vr){ return (vr && !vr.error) ? (vr.data || []) : []; }, function(){ return []; })
+        : Promise.resolve([]);
+      var quotesP = needQuotes
+        ? sb.from('quotes').select('id, customer_id, title, amount, status, created_at')
+            .eq('business_id', me.business_id).in('status', ['draft', 'sent']).gte('created_at', since)
+            .order('created_at', { ascending: true }).limit(100)
+            .then(function(qr){ return (qr && !qr.error) ? (qr.data || []) : []; }, function(){ return []; })
+        : Promise.resolve([]);
+      return Promise.all([visitsP, quotesP]).then(function(res){
+        var profilesById = {};
+        Object.keys(profilesMap).forEach(function(id){ profilesById[id] = profilesMap[id]; });
+        var customerNames = {};
+        customersCache.forEach(function(c){ customerNames[c.id] = c.name; });
+        return { rules: rules, visits: res[0], quotes: res[1], profilesById: profilesById, customerNames: customerNames };
+      });
+    }, function(){ return null; })
+    .catch(function(){ return null; });
+}
+// Feed-item text for one alert item (display only; the pure
+// generators above decide presence and ids). Tapping the row
+// opens the customer — the standard feed path (no gotoCoverage),
+// the same as Phase 38 note items and quote reminders.
+function alertFeedItem(ai){
+  var cust = customersCache.filter(function(x){ return x.id === ai.customerId; })[0]
+    || { id: ai.customerId, name: ai.customerName };
+  return {
+    id: ai.id, customerId: ai.customerId, customer: cust, kind: 'alert',
+    time: ai.time, line1: ai.line1, line2: ai.line2,
+    chip: ai.chip || 'Alert', chipWarn: true
+  };
+}
+
+/* ---------------- Phase 41: Settings → Custom alerts (owner-only) ----
+   The management half of the engine. The card is owner-card
+   (hidden from techs by showTab) and every handler re-checks
+   the role; RLS refuses techs regardless. */
+var alertRulesCache = [];
+function renderAlertRules(){
+  if(!me || me.role !== 'owner') return;
+  var listEl = $('alerts-list');
+  if(!listEl) return;
+  drawAlertThresholdInputs();
+  sb.from('alert_rules').select('*').eq('business_id', me.business_id).order('created_at').then(function(r){
+    if(r.error){ listEl.innerHTML = '<p class="muted">Custom alerts are not switched on yet.</p>'; alertRulesCache = []; return; }
+    alertRulesCache = r.data || [];
+    drawAlertRules();
+  }, function(){ listEl.innerHTML = '<p class="muted">Could not load your alerts (offline?).</p>'; });
+}
+function drawAlertRules(){
+  var listEl = $('alerts-list');
+  if(!listEl) return;
+  if(!alertRulesCache.length){
+    listEl.innerHTML = '<p class="muted">No custom alerts yet — add one below.</p>';
+    return;
+  }
+  listEl.innerHTML = alertRulesCache.map(function(rule){
+    var off = rule.enabled === false;
+    return '<div class="stepitem"><span style="flex:1">' + esc(alertRuleLabel(rule)) +
+      (off ? ' <span class="muted">(off)</span>' : '') + '</span>' +
+      '<button class="ghost small" data-alerttoggle="' + rule.id + '">' + (off ? 'Turn on' : 'Turn off') + '</button>' +
+      '<button class="ghost small" data-alertdel="' + rule.id + '">Delete</button></div>';
+  }).join('');
+  Array.prototype.forEach.call(listEl.querySelectorAll('[data-alerttoggle]'), function(btn){
+    btn.addEventListener('click', function(){
+      if(!me || me.role !== 'owner') return;
+      var rule = alertRulesCache.filter(function(x){ return x.id === btn.getAttribute('data-alerttoggle'); })[0];
+      if(!rule) return;
+      sb.from('alert_rules').update({ enabled: rule.enabled === false }).eq('id', rule.id).then(function(r){
+        if(r.error){ showErr('alerts-err', 'Could not change that alert.'); return; }
+        renderAlertRules(); refreshNotifications();
+      });
+    });
+  });
+  Array.prototype.forEach.call(listEl.querySelectorAll('[data-alertdel]'), function(btn){
+    btn.addEventListener('click', function(){
+      if(!me || me.role !== 'owner') return;
+      sb.from('alert_rules').delete().eq('id', btn.getAttribute('data-alertdel')).then(function(r){
+        if(r.error){ showErr('alerts-err', 'Could not delete that alert.'); return; }
+        showOk('alerts-ok', 'Alert deleted.');
+        renderAlertRules(); refreshNotifications();
+      });
+    });
+  });
+}
+// The add form's threshold control follows the type: a number
+// for days/minutes (with the unit in its label) or a time-of-day
+// input for late check-in. Defaults come from the type metadata.
+function drawAlertThresholdInputs(){
+  var typeSel = $('alert-type'), num = $('alert-threshold'), time = $('alert-threshold-time'), lab = $('alert-threshold-label');
+  if(!typeSel || !num || !time || !lab) return;
+  var meta = alertRuleTypeMeta(typeSel.value) || ALERT_RULE_TYPES[0];
+  if(meta.unit === 'time'){
+    num.classList.add('hidden'); time.classList.remove('hidden');
+    lab.textContent = 'Check-in starts after';
+    if(!time.value) time.value = alertMinutesToTime(meta.def);
+  } else {
+    time.classList.add('hidden'); num.classList.remove('hidden');
+    lab.textContent = meta.unit === 'days'
+      ? (meta.type === 'pool_overdue' ? 'Days overdue' : 'Days waiting')
+      : 'Minutes';
+    if(!num.value) num.value = meta.def;
+  }
+}
+if($('alert-type')) $('alert-type').addEventListener('change', function(){
+  // Switching type resets the threshold to that type's default.
+  if($('alert-threshold')) $('alert-threshold').value = '';
+  if($('alert-threshold-time')) $('alert-threshold-time').value = '';
+  drawAlertThresholdInputs();
+});
+if($('btn-alert-add')) $('btn-alert-add').addEventListener('click', function(){
+  showErr('alerts-err', ''); showOk('alerts-ok', '');
+  if(!me || me.role !== 'owner'){ showErr('alerts-err', 'Only the business owner can manage custom alerts.'); return; }
+  var type = $('alert-type').value;
+  var meta = alertRuleTypeMeta(type);
+  if(!meta){ showErr('alerts-err', 'Pick an alert type.'); return; }
+  var thr;
+  if(meta.unit === 'time'){
+    thr = alertTimeToMinutes($('alert-threshold-time').value);
+    if(thr == null){ showErr('alerts-err', 'Pick a time of day.'); return; }
+  } else {
+    thr = Number($('alert-threshold').value);
+    if(!isFinite(thr) || thr < 0){ showErr('alerts-err', 'Enter a number for the limit.'); return; }
+  }
+  sb.from('alert_rules').insert(alertRuleRow(me.business_id, me.id, type, thr)).then(function(r){
+    if(r.error){ showErr('alerts-err', 'Could not save that alert.'); return; }
+    showOk('alerts-ok', 'Alert added — it will show in your Notifications when it happens.');
+    renderAlertRules(); refreshNotifications();
+  });
+});
+
 function refreshNotifications(){
   if(!me) return Promise.resolve();
   var visible = customersCache.filter(function(c){ return c.active !== false && canUseDashboard(c); });
@@ -6625,7 +6982,7 @@ function refreshNotifications(){
   // visitLookbackDays).
   var start = new Date(); start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - visitLookbackDays([customersCache]));
-  var finish = function(visits, reminderData, covData, jobData, noteData){
+  var finish = function(visits, reminderData, covData, jobData, noteData, alertData){
     var byCust = {};
     (visits || []).forEach(function(v){
       if(!v.finished_at) return; // completed = check-out finished (route view's rule)
@@ -6684,6 +7041,18 @@ function refreshNotifications(){
         nowMs: now.getTime(), windowDays: 30
       }).forEach(function(ni){ items.push(noteFeedItem(ni)); });
     }
+    // Phase 41: the owner's custom alert rules join the feed —
+    // loadAlertData is null for techs, so a tech never sees
+    // alert items (their own work included).
+    if(alertData && alertData.rules && alertData.rules.length){
+      alertData.rules.forEach(function(rule){
+        alertItemsForRule(rule, {
+          customers: visible, visits: alertData.visits, quotes: alertData.quotes,
+          profilesById: alertData.profilesById, customerNames: alertData.customerNames,
+          nowMs: now.getTime(), windowDays: 30
+        }).forEach(function(ai){ items.push(alertFeedItem(ai)); });
+      });
+    }
     items.sort(function(a, b){ return b.time - a.time; });
     notifFeed = items;
     notifFeedBuilt = true;
@@ -6697,8 +7066,9 @@ function refreshNotifications(){
     loadQuoteReminderData(),
     loadCoverageNotifData(),
     loadJobNotifData(),
-    loadNoteNotifData()
-  ]).then(function(res){ finish(res[0], res[1], res[2], res[3], res[4]); });
+    loadNoteNotifData(),
+    loadAlertData()
+  ]).then(function(res){ finish(res[0], res[1], res[2], res[3], res[4], res[5]); });
 }
 function drawNotifFeed(){
   var el = $('notif-feed');

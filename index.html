@@ -779,6 +779,25 @@
         <button class="primary" id="btn-cov-save">Save coverage approvals</button>
         <div class="ok" id="cov-ok"></div>
       </div>
+      <div class="card owner-card" id="alerts-card">
+        <h3>Custom alerts</h3>
+        <p class="muted">Get a notification in your Notifications tab when something crosses a line you set — a pool overdue too long, a visit too long or too short, a late check-in, a quote waiting too long. Only you see these alerts; your techs don't.</p>
+        <div id="alerts-list"></div>
+        <label for="alert-type">New alert</label>
+        <select id="alert-type">
+          <option value="pool_overdue">Pool overdue by more than…</option>
+          <option value="long_visit">A visit lasts longer than…</option>
+          <option value="short_visit">A visit lasts less than…</option>
+          <option value="late_arrival">A check-in starts after…</option>
+          <option value="quote_aging">A quote waits unapproved for more than…</option>
+        </select>
+        <label id="alert-threshold-label" for="alert-threshold">Days overdue</label>
+        <input id="alert-threshold" type="number" min="0" step="1">
+        <input id="alert-threshold-time" type="time" class="hidden">
+        <button class="primary" id="btn-alert-add">Add alert</button>
+        <div class="ok" id="alerts-ok"></div>
+        <div class="err" id="alerts-err"></div>
+      </div>
       <div class="card">
         <h3>About</h3>
         <p class="muted" id="about-line"></p>
