@@ -3498,7 +3498,7 @@ function setOfficeSection(name){
   Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), function(b){
     b.classList.toggle('active', b.getAttribute('data-office') === name);
   });
-  ['quotes','jobs','invoices','equipment','reports'].forEach(function(s){
+  ['quotes','jobs','invoices','equipment','reports','scorecards'].forEach(function(s){
     $('office-' + s).classList.toggle('hidden', s !== name);
   });
   if(name === 'quotes') renderQuotes();
@@ -3506,6 +3506,7 @@ function setOfficeSection(name){
   if(name === 'invoices') renderInvoices();
   if(name === 'equipment') renderEquipment();
   if(name === 'reports') renderReports();
+  if(name === 'scorecards') renderScorecards();
 }
 Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), function(b){
   b.addEventListener('click', function(){ setOfficeSection(b.getAttribute('data-office')); });
@@ -4339,6 +4340,218 @@ function renderReports(){
       (techRows ? '<div class="card" style="margin-top:12px"><h3>This week by technician</h3>' + techRows + '</div>' : '') +
       (overdueRows ? '<div class="card"><h3>Overdue equipment</h3>' + overdueRows + '</div>' : '');
   });
+}
+
+/* ----- Phase 40: tech scorecards -----
+   Automatically derived from data ChemFlow already captures —
+   NO new data entry, no new fields or forms, and no changes to
+   the check-in/visit flow. Every definition is the app's own:
+   - A visit is COMPLETED when finished_at is set (the rule
+     loadCompletedVisitKeys, customerStatus and Reports all use),
+     bucketed by the local date of started_at.
+   - A stop is DUE on each of the customer's service occurrences
+     in the period (serviceOccurrences — the plan-aware stepping
+     the route's isServiceOccurrence test uses, clipped to the
+     plan's start/end window the way serviceDueInfo clips it),
+     and a due stop counts as completed when a completed visit by
+     the assigned tech lands inside the app's cover window
+     [due, due+6] — the window serviceItemFor uses to decide a
+     pool is covered.
+   - Attribution is visits.tech_id (the membership that checked
+     in; doCheckin stamps me.id). Due stops follow the customer's
+     CURRENT assignment (customers.technician_id) — ChemFlow
+     keeps no assignment history, so past stops follow it too.
+   The math is pure (exercised in Node); the loader is one
+   bounded query (the period window, max 30 days). */
+var scorecardPeriod = '30d'; // '30d' (default) | 'week'
+// Pure: the period window. 'week' starts on Monday (the
+// renderReports week convention); '30d' is today plus the 29
+// days before it. Both end TODAY — a stop due later this week
+// is not yet due and never counts against a tech.
+function scorecardPeriodBounds(period, now){
+  var end = dayStartOf(now || new Date());
+  var start = new Date(end);
+  if(period === 'week') start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+  else start.setDate(start.getDate() - 29);
+  return { start: start, end: end, period: period === 'week' ? 'week' : '30d' };
+}
+// Pure: this customer's due dates inside the period — the
+// serviceOccurrences stepping, clipped to the plan's own
+// start/end window. A customer with no usable service_day has
+// no due stops (serviceOccurrences returns []), never a guess.
+function scorecardDueDates(c, bounds){
+  if(!c) return [];
+  var startD = c.service_start ? parseDateOnly(c.service_start) : null;
+  var endD = c.service_end ? parseDateOnly(c.service_end) : null;
+  return serviceOccurrences(c, bounds.start, bounds.end).filter(function(o){
+    if(startD && o < startD) return false;
+    if(endD && o > endD) return false;
+    return true;
+  });
+}
+// Pure: minutes since local midnight for an ISO timestamp, or
+// null when it doesn't parse.
+function minutesOfDay(iso){
+  if(!iso) return null;
+  var d = new Date(iso);
+  if(isNaN(d.getTime())) return null;
+  return d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60;
+}
+// Pure: a mean time-of-day as a clock time ("9:42 AM"); "—" when
+// there is nothing to average — an honest blank, not midnight.
+function fmtClockMinutes(mins){
+  if(mins == null || !isFinite(mins)) return '—';
+  var total = Math.round(mins);
+  var h24 = Math.floor(total / 60) % 24, m = total % 60;
+  var suffix = h24 < 12 ? 'AM' : 'PM';
+  var h = h24 % 12; if(h === 0) h = 12;
+  return h + ':' + (m < 10 ? '0' : '') + m + ' ' + suffix;
+}
+// Pure: a mean duration as "24 min" / "1 h 5 min"; "—" when no
+// visit in the period had both a check-in and a check-out.
+function fmtDurationMinutes(mins){
+  if(mins == null || !isFinite(mins)) return '—';
+  var total = Math.round(mins);
+  if(total < 60) return total + ' min';
+  var h = Math.floor(total / 60), m = total % 60;
+  return m ? h + ' h ' + m + ' min' : h + ' h';
+}
+// Pure: one tech's scorecard over the period. visits = the
+// business's visits in the period window (the loader bounds
+// them); customers = the active customers (assignment +
+// schedules). Returns counts and means; every mean is null
+// (rendered "—") when its sample is empty.
+function computeScorecard(techId, visits, customers, bounds){
+  var startKey = dateKeyOf(bounds.start), endKey = dateKeyOf(bounds.end);
+  function inPeriod(v){
+    if(!v || !v.started_at) return false;
+    var t = Date.parse(v.started_at);
+    if(isNaN(t)) return false;
+    var k = dateKeyOf(new Date(t));
+    return k >= startKey && k <= endKey;
+  }
+  var mine = (visits || []).filter(function(v){ return v && v.tech_id === techId && inPeriod(v); });
+  var completed = mine.filter(function(v){ return !!v.finished_at; });
+  // Due stops + coverage, per assigned customer. Coverage uses
+  // the app's own rule: a completed visit by this tech whose
+  // started_at date lands in [due, due+6] covers the stop.
+  var due = 0, covered = 0;
+  (customers || []).forEach(function(c){
+    if(!c || c.technician_id !== techId) return;
+    var keys = [];
+    completed.forEach(function(v){ if(v.customer_id === c.id) keys.push(dateKeyOf(new Date(v.started_at))); });
+    scorecardDueDates(c, bounds).forEach(function(o){
+      due++;
+      var dk = dateKeyOf(o), ek = dateKeyOf(addDaysTo(o, 6));
+      var hit = keys.some(function(k){ return k >= dk && k <= ek; });
+      if(hit) covered++;
+    });
+  });
+  // Average arrival: mean check-in time-of-day over the period's
+  // completed (serviced) visits.
+  var arrivals = [];
+  completed.forEach(function(v){
+    var m = minutesOfDay(v.started_at);
+    if(m != null) arrivals.push(m);
+  });
+  // Average duration: check-out minus check-in, only where both
+  // exist and the pair is sane. Visits with no check-out (still
+  // open) are excluded from the mean and COUNTED, never faked.
+  var durs = [], noCheckout = 0;
+  mine.forEach(function(v){
+    if(!v.finished_at){ noCheckout++; return; }
+    var s = Date.parse(v.started_at), f = Date.parse(v.finished_at);
+    if(isNaN(s) || isNaN(f) || f < s){ noCheckout++; return; }
+    durs.push((f - s) / 60000);
+  });
+  function mean(xs){ return xs.length ? xs.reduce(function(a, b){ return a + b; }, 0) / xs.length : null; }
+  return {
+    techId: techId,
+    visitsCompleted: completed.length,
+    dueCount: due,
+    coveredCount: covered,
+    completionRate: due ? Math.round(covered / due * 100) : null,
+    avgArrivalMin: mean(arrivals),
+    avgDurationMin: mean(durs),
+    durationVisits: durs.length,
+    noCheckoutCount: noCheckout
+  };
+}
+// Pure: whose scorecards the viewer sees — the owner gets one
+// card per technician on the team; a tech gets ONLY their own
+// (the Phase 26 jobs scoping rule, applied to scorecards).
+// Display scoping over data already loaded; RLS is unchanged.
+function scorecardProfilesForViewer(profiles, viewer){
+  if(!viewer) return [];
+  var techs = (profiles || []).filter(function(p){ return p && p.role === 'tech'; });
+  techs.sort(function(a, b){
+    return String(a.name || a.email || '').localeCompare(String(b.name || b.email || ''));
+  });
+  if(viewer.role === 'owner') return techs;
+  return techs.filter(function(p){ return p.id === viewer.id; });
+}
+// Pure: one scorecard's HTML (name resolved by the caller).
+function scorecardCardHtml(card, techName){
+  var rate = card.completionRate == null ? '—' : card.completionRate + '%';
+  var html = '<div class="card"><h3>' + esc(techName) + '</h3>' +
+    '<div class="stats">' +
+    '<div class="stat"><div class="n">' + card.visitsCompleted + '</div><div class="l">Visits completed</div></div>' +
+    '<div class="stat"><div class="n">' + card.dueCount + '</div><div class="l">Stops due</div></div>' +
+    '<div class="stat"><div class="n">' + rate + '</div><div class="l">Completion rate</div></div>' +
+    '<div class="stat"><div class="n">' + esc(fmtClockMinutes(card.avgArrivalMin)) + '</div><div class="l">Avg arrival</div></div>' +
+    '<div class="stat"><div class="n">' + esc(fmtDurationMinutes(card.avgDurationMin)) + '</div><div class="l">Avg visit length</div></div>' +
+    '</div>';
+  if(card.dueCount) html += '<div class="muted" style="margin-top:8px">' + card.coveredCount + ' of ' + card.dueCount + ' due stop(s) completed.</div>';
+  if(card.noCheckoutCount) html += '<div class="muted">' + card.noCheckoutCount + ' visit(s) had no check-out recorded — left out of the average visit length.</div>';
+  return html + '</div>';
+}
+function scorecardToggleHtml(){
+  return '<div class="pills">' +
+    '<button data-scperiod="week"' + (scorecardPeriod === 'week' ? ' class="active"' : '') + '>This week</button>' +
+    '<button data-scperiod="30d"' + (scorecardPeriod === '30d' ? ' class="active"' : '') + '>Last 30 days</button></div>';
+}
+function wireScorecardToggle(){
+  Array.prototype.forEach.call(document.querySelectorAll('[data-scperiod]'), function(b){
+    b.addEventListener('click', function(){
+      scorecardPeriod = b.getAttribute('data-scperiod');
+      renderScorecards();
+    });
+  });
+}
+function renderScorecards(){
+  var wrap = $('scorecards-wrap');
+  if(!wrap || !me) return;
+  var bounds = scorecardPeriodBounds(scorecardPeriod, new Date());
+  wrap.innerHTML = scorecardToggleHtml() + '<div class="card"><p class="muted">Loading scorecards…</p></div>';
+  wireScorecardToggle();
+  // ONE bounded query: this period's visits for the business
+  // (30 days max). Customers come from the Office cache
+  // (loadCustomersCache runs in renderOffice before any section
+  // renders); profiles from profilesMap.
+  sb.from('visits').select('id, tech_id, customer_id, started_at, finished_at')
+    .eq('business_id', me.business_id)
+    .gte('started_at', bounds.start.toISOString()).lt('started_at', addDaysTo(bounds.end, 1).toISOString())
+    .then(function(r){
+      // Phase 21 rule (as in Reports): a failed query means the
+      // numbers would be made-up zeros — say so instead.
+      if(!r || r.error){
+        wrap.innerHTML = scorecardToggleHtml() + '<div class="card"><p class="muted">Couldn\'t load scorecards — check your connection and try again.</p></div>';
+        wireScorecardToggle();
+        return;
+      }
+      var techs = scorecardProfilesForViewer(Object.keys(profilesMap).map(function(id){ return profilesMap[id]; }), me);
+      if(!techs.length){
+        wrap.innerHTML = scorecardToggleHtml() + '<div class="card"><p class="muted">' +
+          (me.role === 'owner' ? 'No technicians on the team yet.' : 'No scorecard to show yet.') + '</p></div>';
+        wireScorecardToggle();
+        return;
+      }
+      var visits = r.data || [];
+      wrap.innerHTML = scorecardToggleHtml() + techs.map(function(p){
+        return scorecardCardHtml(computeScorecard(p.id, visits, customersCache, bounds), techNameOf(p.id));
+      }).join('');
+      wireScorecardToggle();
+    });
 }
 
 /* ---------------- customer detail ---------------- */
