@@ -3072,6 +3072,9 @@ function renderDirectory(){
     return loadCompletedVisitKeys(list).then(function(keysByCust){
       dirRows = buildDirectoryRows(visible, keysByCust, new Date(), completedVisitTimes);
       drawDirectoryList();
+      // Phase 42 amendment: with the cost sort active, refresh
+      // its totals against the fresh directory (async redraw).
+      if(dirSortMode === 'chemcost') loadDirChemCosts();
       refreshProbeAlerts(list);
       refreshNotifications();
     });
@@ -3084,6 +3087,16 @@ function drawDirectoryList(){
   var rows = dirRows.filter(function(r){
     return !q || (r.c.name || '').toLowerCase().indexOf(q) >= 0 || (r.c.address || '').toLowerCase().indexOf(q) >= 0;
   });
+  // Phase 42 amendment: the chemical-cost sort. While the
+  // totals load (or if the load failed), say so instead of
+  // rendering a wrong order or made-up $0.00s.
+  if(dirSortMode === 'chemcost' && !dirChemCosts){
+    el.innerHTML = '<div class="card"><p class="muted">' +
+      (dirChemCostFailed ? 'Couldn\'t load chemical costs — check your connection and try again.' : 'Loading chemical costs…') +
+      '</p></div>';
+    return;
+  }
+  if(dirSortMode === 'chemcost') rows = sortDirRowsByChemCost(rows, dirChemCosts);
   if(!dirRows.length){
     el.innerHTML = '<div class="card"><p class="muted">No customers yet.' + (me.role === 'owner' ? ' Add the first one below.' : '') + '</p></div>';
     return;
@@ -3100,6 +3113,7 @@ function drawDirectoryList(){
       '<h3>' + statusDotHtml(r.st) + esc(c.name) + '</h3>' +
       '<div class="muted">' + esc(c.address || '') + '</div>' +
       '<div class="muted">Ideal day: ' + esc(c.service_day || 'Not set') + ' · ' + esc(techName) + '</div>' +
+      (dirSortMode === 'chemcost' ? '<div class="muted">Chemical cost (last 30 days): ' + money((dirChemCosts && dirChemCosts[c.id]) || 0) + '</div>' : '') +
       '<span class="chip' + chipCls + '">' + esc(statusChipText(r.st)) + '</span>' +
       '</div>';
   }).join('');
@@ -3111,6 +3125,11 @@ function drawDirectoryList(){
   });
 }
 $('dir-search').addEventListener('input', drawDirectoryList);
+$('dir-sort').addEventListener('change', function(){
+  dirSortMode = $('dir-sort').value;
+  if(dirSortMode === 'chemcost' && !dirChemCosts && !dirChemCostFailed) loadDirChemCosts();
+  else drawDirectoryList();
+});
 $('btn-dir-add').addEventListener('click', function(){
   resetCustomerForm();
   $('cust-form-card').scrollIntoView();
@@ -3498,7 +3517,7 @@ function setOfficeSection(name){
   Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), function(b){
     b.classList.toggle('active', b.getAttribute('data-office') === name);
   });
-  ['quotes','jobs','invoices','equipment','reports','scorecards'].forEach(function(s){
+  ['quotes','jobs','invoices','equipment','reports','scorecards','inventory'].forEach(function(s){
     $('office-' + s).classList.toggle('hidden', s !== name);
   });
   if(name === 'quotes') renderQuotes();
@@ -3507,6 +3526,7 @@ function setOfficeSection(name){
   if(name === 'equipment') renderEquipment();
   if(name === 'reports') renderReports();
   if(name === 'scorecards') renderScorecards();
+  if(name === 'inventory') renderInventory();
 }
 Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), function(b){
   b.addEventListener('click', function(){ setOfficeSection(b.getAttribute('data-office')); });
@@ -4554,6 +4574,493 @@ function renderScorecards(){
     });
 }
 
+/* ----- Phase 42: inventory + chemical cost tracking -----
+   Office → Inventory, near the bottom of the Office tab
+   (Carter, 2026-12-08; Pool Brain parity item 3). Two halves:
+   (1) a CATALOG of the chemicals the business stocks — name,
+   the unit it is priced per, cost per unit, quantity on hand —
+   kept in public.inventory_items (phase42.sql) and edited by
+   the OWNER by hand; (2) a COST REPORT that prices what techs
+   already log on visits against that catalog.
+   The visit data consumed is the REAL Phase 5 shape:
+   public.visit_chemicals rows { visit_id, chemical, amount,
+   unit }, written replace-on-save by the visit details flow
+   (the check-in form's three known chemicals — 'Acid',
+   'Chlorine', 'Alkalinity increaser' — plus free-text custom
+   names; units come from the form's selects: 'fl oz', 'oz',
+   'lbs', 'gal'). The dosing calculator feeds the same rows via
+   applyDoseCalc → collectChemicals, so calculator-dosed visits
+   price here too with no extra work.
+   MATCHING (honest, never guessed): an entry prices when a
+   catalog item has the same name (trimmed, case-insensitive)
+   AND the entry's unit equals the item's unit (trimmed,
+   case-insensitive). Cost = amount × cost_per_unit. Anything
+   else — unknown name, or a unit that differs with no honest
+   conversion — lands in the report's "Not counted yet" list
+   with its amounts, never silently dropped.
+   PERIOD: the Phase 40 toggle and bounds ('week' = Monday
+   start, '30d' = today + the 29 days before), visits bucketed
+   by the local date of started_at. A visit's chemical entries
+   count whether or not the visit was checked out: a saved
+   entry is a deliberate record of chemicals used.
+   STOCK: owner-manual ONLY. Visit saves never decrement
+   quantity_on_hand — the details save replaces a visit's
+   chemical rows wholesale, so auto-decrement would
+   double-count on every re-save, and the store has no
+   idempotency key to make it safe.
+   OWNER / TECH: costs are employer financial data. Owners
+   query inventory_items directly (owner-only RLS). Techs
+   never touch that table — their stock view comes from the
+   inventory_stock_list() RPC, whose output has no cost column
+   at all — and they never see the report, the form, or any
+   price. Every write function below refuses for techs before
+   any database call (the saveBodyDetails pattern).
+   AMENDMENT (Carter, 2026-12-08, later the same day) — the
+   tension, resolved: Carter moved the customer RANKING out of
+   this section (the Office report keeps the catalog, the
+   business total, and the unmatched list) and granted techs
+   two SPECIFIC per-customer figures for their OWN assigned
+   customers: (1) the Routes directory can sort by chemical
+   cost (Last 30 days), showing each customer's period total;
+   (2) the customer page's bottom card, "Average monthly
+   chemical cost" (last 90 days). The amendment wins for those
+   two figures ONLY — catalog prices and the business-wide
+   total stay owner-only. Both figures come from the
+   customer_chem_costs() RPC (phase42.sql): a security-definer
+   aggregate that returns per-customer totals (never a price)
+   and scopes a tech caller to their assigned customers
+   server-side, so the grant cannot widen. The pure ordering
+   and averaging live below (sortDirRowsByChemCost,
+   avgMonthlyChemCost) and are exercised in Node. */
+var inventoryPeriod = '30d'; // '30d' (default) | 'week'
+var inventoryEditId = null;  // catalog item loaded in the form, or null when adding
+var inventoryItems = [];     // the owner's catalog (never loaded for a tech)
+
+// Pure: catalog matching keys — names and units compare
+// trimmed and case-insensitive, so ' chlorine ' logged on a
+// visit still finds the 'Chlorine' the owner priced.
+function chemNameKey(name){ return String(name == null ? '' : name).trim().toLowerCase(); }
+function chemUnitKey(unit){ return String(unit == null ? '' : unit).trim().toLowerCase(); }
+// Pure: cents rounding, so ranked rows always add up to the
+// business total shown above them.
+function roundCents(n){ return Math.round((parseFloat(n) || 0) * 100) / 100; }
+// Pure: a quantity for display — 2.50 shows as 2.5, 120 as 120.
+function fmtQty(n){
+  var v = parseFloat(n);
+  if(isNaN(v)) return '0';
+  return String(parseFloat(v.toFixed(2)));
+}
+// Pure: the chemical cost report. items = catalog rows
+// { name, unit, cost_per_unit }; visits = the period query's
+// rows { id, customer_id, started_at }; chemRows =
+// visit_chemicals rows { visit_id, chemical, amount, unit }
+// for those visits; customers = the active customers
+// { id, name } (the Office cache). Per-customer costs are
+// aggregated for EVERY customer (zero-cost included) and for
+// visits whose customer is no longer active ('Inactive
+// customer'), so the business total is the whole business's
+// matched spend — nothing priced is left out of it. (The
+// per-customer rows were the Office ranking until the
+// amendment moved ranking to the Routes sort, which runs on
+// the customer_chem_costs RPC; the rows remain the total's
+// audit trail and are still exercised in Node.)
+function computeChemCostReport(items, visits, chemRows, customers, bounds){
+  var startKey = dateKeyOf(bounds.start), endKey = dateKeyOf(bounds.end);
+  var visitCust = {}, entries = 0;
+  (visits || []).forEach(function(v){
+    if(!v || !v.started_at) return;
+    var t = Date.parse(v.started_at);
+    if(isNaN(t)) return;
+    var k = dateKeyOf(new Date(t));
+    if(k >= startKey && k <= endKey) visitCust[v.id] = v.customer_id;
+  });
+  var byName = {};
+  (items || []).forEach(function(it){
+    var k = chemNameKey(it && it.name);
+    if(k && !byName[k]) byName[k] = it; // first item wins; the form refuses duplicate names
+  });
+  var perCust = {}, unmatched = {};
+  (chemRows || []).forEach(function(row){
+    if(!row || !(row.visit_id in visitCust)) return;
+    entries++;
+    var custId = visitCust[row.visit_id];
+    var rec = perCust[custId] || (perCust[custId] = { cost: 0, visits: {} });
+    rec.visits[row.visit_id] = true;
+    var amt = parseFloat(row.amount); if(isNaN(amt)) amt = 0;
+    var item = byName[chemNameKey(row.chemical)];
+    if(item && chemUnitKey(row.unit) === chemUnitKey(item.unit)){
+      rec.cost += amt * (parseFloat(item.cost_per_unit) || 0);
+    } else {
+      var uk = chemNameKey(row.chemical) + '|' + chemUnitKey(row.unit);
+      var u = unmatched[uk];
+      if(!u){
+        u = unmatched[uk] = {
+          name: String(row.chemical == null ? '' : row.chemical).trim(),
+          unit: String(row.unit == null ? '' : row.unit).trim(),
+          amount: 0, rows: 0,
+          reason: item ? 'unit' : 'name',
+          catalogUnit: item ? item.unit : null
+        };
+      }
+      u.amount += amt; u.rows++;
+    }
+  });
+  var seen = {}, rows = [];
+  (customers || []).forEach(function(c){
+    if(!c) return;
+    seen[c.id] = true;
+    var rec = perCust[c.id];
+    rows.push({ customerId: c.id, name: c.name, cost: rec ? roundCents(rec.cost) : 0, visits: rec ? Object.keys(rec.visits).length : 0 });
+  });
+  Object.keys(perCust).forEach(function(id){
+    if(seen[id]) return;
+    var rec = perCust[id];
+    rows.push({ customerId: id, name: 'Inactive customer', cost: roundCents(rec.cost), visits: Object.keys(rec.visits).length });
+  });
+  rows.sort(function(a, b){
+    if(b.cost !== a.cost) return b.cost - a.cost;
+    return String(a.name).localeCompare(String(b.name));
+  });
+  var total = 0;
+  rows.forEach(function(r){ total += r.cost; });
+  var un = Object.keys(unmatched).map(function(k){
+    var u = unmatched[k];
+    return { name: u.name, unit: u.unit, amount: roundCents(u.amount), rows: u.rows, reason: u.reason, catalogUnit: u.catalogUnit };
+  });
+  un.sort(function(a, b){ return String(a.name).localeCompare(String(b.name)); });
+  return { rows: rows, total: roundCents(total), unmatched: un, entries: entries };
+}
+// Pure: the period toggle (Phase 40's control, same labels).
+function inventoryToggleHtml(){
+  return '<div class="pills">' +
+    '<button data-invperiod="week"' + (inventoryPeriod === 'week' ? ' class="active"' : '') + '>This week</button>' +
+    '<button data-invperiod="30d"' + (inventoryPeriod === '30d' ? ' class="active"' : '') + '>Last 30 days</button></div>';
+}
+// Pure: the cost report's HTML. money() formats; every name is
+// escaped. AMENDMENT: no customer ranking here — the ranking
+// moved to the Routes directory sort; this card carries the
+// business total, and the unmatched list below does the rest.
+function chemCostReportHtml(report, period){
+  var h = '<div class="card"><h3>Chemical costs — ' + (period === 'week' ? 'This week' : 'Last 30 days') + '</h3>' +
+    '<div class="stats"><div class="stat"><div class="n">' + money(report.total) + '</div><div class="l">Total chemical cost</div></div></div>';
+  if(report.entries === 0){
+    h += '<p class="muted">No chemicals were logged on visits in this period, so there is nothing to price yet.</p>';
+  } else {
+    h += '<p class="muted">To see which customers cost the most, open the Routes list and sort it by chemical cost.</p>';
+  }
+  h += '</div>';
+  if(report.unmatched.length){
+    h += '<div class="card"><h3>Not counted yet</h3>' +
+      '<p class="muted">These were logged on visits but are not priced. Add the chemical to your stock list below with the same name and unit — or fix the unit there — and it will count here.</p>' +
+      report.unmatched.map(function(u){
+        var why = u.reason === 'unit' ? ' <span class="muted">(your stock list prices ' + esc(u.name) + ' per ' + esc(u.catalogUnit) + ')</span>' : '';
+        return '<div class="muted">• ' + esc(u.name) + ' — ' + esc(fmtQty(u.amount)) + ' ' + esc(u.unit) +
+          ' across ' + u.rows + ' log entr' + (u.rows === 1 ? 'y' : 'ies') + why + '</div>';
+      }).join('') + '</div>';
+  }
+  return h;
+}
+// Pure: one catalog item's card (owner view — price shown).
+function inventoryItemCardHtml(item){
+  return '<div class="card"><h3>' + esc(item.name) + '</h3>' +
+    '<div class="muted">' + esc(fmtQty(item.quantity_on_hand)) + ' ' + esc(item.unit) + ' on hand · ' + money(item.cost_per_unit) + ' per ' + esc(item.unit) + '</div>' +
+    '<div class="rowbtns">' +
+    '<button class="ghost small" data-invact="minus" data-inv="' + item.id + '">- 1</button>' +
+    '<button class="ghost small" data-invact="plus" data-inv="' + item.id + '">+ 1</button>' +
+    '<button class="ghost small" data-invact="edit" data-inv="' + item.id + '">Edit</button>' +
+    '<button class="ghost small" data-invact="del" data-inv="' + item.id + '">Delete</button></div></div>';
+}
+// Pure: the add/edit form card. In edit mode the fields come
+// prefilled from the item inventoryEditId names.
+function inventoryFormHtml(){
+  var item = null;
+  if(inventoryEditId) item = inventoryItems.filter(function(x){ return x.id === inventoryEditId; })[0] || null;
+  var v = function(x){ return item ? esc(x == null ? '' : x) : ''; };
+  return '<div class="card" id="inv-form-card"><h3>' + (item ? 'Edit chemical' : 'Add a chemical you stock') + '</h3>' +
+    '<div class="err" id="inv-err"></div>' +
+    '<label>Name</label><input id="inv-name" type="text" placeholder="e.g. Chlorine" value="' + v(item && item.name) + '">' +
+    '<div class="grid2"><div><label>Unit it is priced per</label><input id="inv-unit" type="text" list="inv-units" placeholder="e.g. lbs" value="' + v(item && item.unit) + '">' +
+    '<datalist id="inv-units"><option value="fl oz"></option><option value="oz"></option><option value="lbs"></option><option value="gal"></option><option value="tablet"></option><option value="each"></option></datalist></div>' +
+    '<div><label>Cost per unit ($)</label><input id="inv-cost" type="number" step="0.01" min="0" inputmode="decimal" value="' + v(item && item.cost_per_unit) + '"></div></div>' +
+    '<label>Quantity on hand</label><input id="inv-qty" type="number" step="any" min="0" inputmode="decimal" value="' + v(item && item.quantity_on_hand) + '">' +
+    '<div class="rowbtns"><button class="primary" id="btn-inv-save">' + (item ? 'Save changes' : 'Add to stock') + '</button>' +
+    (item ? '<button class="ghost" id="btn-inv-cancel">Cancel edit</button>' : '') + '</div>' +
+    '<p class="muted">Use the same name and unit your technicians pick on a visit (Acid, Chlorine, Alkalinity increaser, or a custom name) so logged chemicals price automatically.</p></div>';
+}
+// Pure: form + item list (owner catalog half of the section).
+function inventoryCatalogHtml(){
+  var h = inventoryFormHtml();
+  if(!inventoryItems.length){
+    return h + '<div class="card"><p class="muted">Nothing stocked yet. Add the chemicals you use, with what each one costs, and ChemFlow will price what your technicians log on visits.</p></div>';
+  }
+  return h + inventoryItems.map(inventoryItemCardHtml).join('');
+}
+// Pure: the TECHNICIAN stock view — names and quantities only.
+// Its rows come from inventory_stock_list(), which returns no
+// cost column, so there is no price in this data to hide.
+function techStockHtml(rows){
+  var h = '<div class="card"><h3>Chemicals in stock</h3>';
+  if(!rows.length) h += '<p class="muted">Nothing stocked yet — your employer keeps the stock list.</p>';
+  else h += rows.map(function(r){
+    return '<div class="stepitem"><span style="flex:1"><strong>' + esc(r.name) + '</strong></span>' +
+      '<span>' + esc(fmtQty(r.quantity_on_hand)) + ' ' + esc(r.unit) + ' on hand</span></div>';
+  }).join('');
+  return h + '<p class="muted">Your employer manages the stock list and the costs.</p></div>';
+}
+/* Owner-only writes — enforced here AND by the owner-only RLS
+   policies in phase42.sql. A tech never reaches a write: the
+   form never renders for them and these refuse up front. */
+function saveInventoryItem(id, row){
+  if(!me || me.role !== 'owner') return Promise.resolve({ error: { message: 'Only the business owner can change the stock list.' }, refused: true });
+  if(id){
+    var upd = { name: row.name, unit: row.unit, cost_per_unit: row.cost_per_unit, quantity_on_hand: row.quantity_on_hand, updated_at: new Date().toISOString() };
+    return sb.from('inventory_items').update(upd).eq('id', id);
+  }
+  return sb.from('inventory_items').insert(row);
+}
+function deleteInventoryItem(id){
+  if(!me || me.role !== 'owner') return Promise.resolve({ error: { message: 'Only the business owner can change the stock list.' }, refused: true });
+  return sb.from('inventory_items').delete().eq('id', id);
+}
+function adjustInventoryItem(item, delta){
+  if(!me || me.role !== 'owner' || !item) return;
+  var cur = parseFloat(item.quantity_on_hand) || 0;
+  var next = Math.max(0, cur + delta); // on hand never goes below zero
+  if(next === cur) return;
+  sb.from('inventory_items').update({ quantity_on_hand: next, updated_at: new Date().toISOString() }).eq('id', item.id).then(function(r){
+    if(r && r.error) return;
+    loadInventoryItems().then(function(){ renderInventoryCatalog(); });
+  });
+}
+function loadInventoryItems(){
+  return sb.from('inventory_items').select('*').eq('business_id', me.business_id).order('name').then(function(r){
+    if(!r || r.error) return false;
+    inventoryItems = r.data || [];
+    return true;
+  });
+}
+function renderInventory(){
+  var wrap = $('inventory-wrap');
+  if(!wrap || !me) return;
+  if(me.role !== 'owner'){
+    // Technician path: stock levels only, via the RPC whose
+    // output has no cost column. No form, no report, no prices.
+    wrap.innerHTML = '<div class="card"><p class="muted">Loading stock…</p></div>';
+    sb.rpc('inventory_stock_list').then(function(r){
+      if(!r || r.error){
+        wrap.innerHTML = '<div class="card"><p class="muted">Couldn\'t load stock — check your connection and try again.</p></div>';
+        return;
+      }
+      wrap.innerHTML = techStockHtml(r.data || []);
+    });
+    return;
+  }
+  wrap.innerHTML = '<div id="inv-toggle">' + inventoryToggleHtml() + '</div><div id="inv-report"></div><div id="inv-catalog"></div>';
+  wireInventoryToggle();
+  loadInventoryItems().then(function(ok){
+    if(!ok){
+      // Phase 21 rule: a failed load is said out loud, never
+      // rendered as an empty catalog with made-up zeros.
+      var cat = $('inv-catalog');
+      if(cat) cat.innerHTML = '<div class="card"><p class="muted">Couldn\'t load your stock list — check your connection and try again.</p></div>';
+      return;
+    }
+    renderInventoryCatalog();
+    renderInventoryReport();
+  });
+}
+function wireInventoryToggle(){
+  Array.prototype.forEach.call(document.querySelectorAll('[data-invperiod]'), function(b){
+    b.addEventListener('click', function(){
+      inventoryPeriod = b.getAttribute('data-invperiod');
+      var t = $('inv-toggle');
+      if(t){ t.innerHTML = inventoryToggleHtml(); wireInventoryToggle(); }
+      renderInventoryReport(); // the catalog + form are left exactly as they are
+    });
+  });
+}
+function renderInventoryReport(){
+  var box = $('inv-report');
+  if(!box || !me || me.role !== 'owner') return; // the report is owner-only; techs never query for it
+  var bounds = scorecardPeriodBounds(inventoryPeriod, new Date());
+  box.innerHTML = '<div class="card"><p class="muted">Loading chemical costs…</p></div>';
+  // Bounded like scorecards: this period's visits, then the
+  // chemical rows logged on exactly those visits.
+  sb.from('visits').select('id, customer_id, started_at, finished_at')
+    .eq('business_id', me.business_id)
+    .gte('started_at', bounds.start.toISOString()).lt('started_at', addDaysTo(bounds.end, 1).toISOString())
+    .then(function(r){
+      if(!r || r.error){
+        box.innerHTML = '<div class="card"><p class="muted">Couldn\'t load chemical costs — check your connection and try again.</p></div>';
+        return;
+      }
+      var visits = r.data || [];
+      if(!visits.length){
+        box.innerHTML = chemCostReportHtml(computeChemCostReport(inventoryItems, [], [], customersCache, bounds), bounds.period);
+        return;
+      }
+      var ids = visits.map(function(v){ return v.id; });
+      sb.from('visit_chemicals').select('visit_id, chemical, amount, unit')
+        .eq('business_id', me.business_id).in('visit_id', ids)
+        .then(function(cr){
+          if(!cr || cr.error){
+            box.innerHTML = '<div class="card"><p class="muted">Couldn\'t load chemical costs — check your connection and try again.</p></div>';
+            return;
+          }
+          box.innerHTML = chemCostReportHtml(computeChemCostReport(inventoryItems, visits, cr.data || [], customersCache, bounds), bounds.period);
+        });
+    });
+}
+function renderInventoryCatalog(){
+  var box = $('inv-catalog');
+  if(!box || !me || me.role !== 'owner') return;
+  box.innerHTML = inventoryCatalogHtml();
+  $('btn-inv-save').addEventListener('click', saveInventoryFromForm);
+  var cancel = $('btn-inv-cancel');
+  if(cancel) cancel.addEventListener('click', function(){ inventoryEditId = null; renderInventoryCatalog(); });
+  Array.prototype.forEach.call(box.querySelectorAll('[data-invact]'), function(btn){
+    btn.addEventListener('click', function(){
+      var item = inventoryItems.filter(function(x){ return x.id === btn.getAttribute('data-inv'); })[0];
+      if(!item) return;
+      var act = btn.getAttribute('data-invact');
+      if(act === 'edit'){ inventoryEditId = item.id; renderInventoryCatalog(); var fc = $('inv-form-card'); if(fc) fc.scrollIntoView(); }
+      if(act === 'del'){
+        if(window.confirm('Remove ' + item.name + ' from your stock list? Chemicals already logged on visits stay logged — they just stop pricing.')){
+          deleteInventoryItem(item.id).then(function(r){
+            if(r && r.error) return;
+            if(inventoryEditId === item.id) inventoryEditId = null;
+            loadInventoryItems().then(function(){ renderInventoryCatalog(); renderInventoryReport(); });
+          });
+        }
+      }
+      if(act === 'plus') adjustInventoryItem(item, 1);
+      if(act === 'minus') adjustInventoryItem(item, -1);
+    });
+  });
+}
+function saveInventoryFromForm(){
+  showErr('inv-err', '');
+  var name = $('inv-name').value.trim();
+  var unit = $('inv-unit').value.trim();
+  if(!name){ showErr('inv-err', 'Give the chemical a name.'); return; }
+  if(!unit){ showErr('inv-err', 'Enter the unit it is priced per (like lbs or fl oz).'); return; }
+  var cost = parseFloat($('inv-cost').value);
+  if(isNaN(cost) || cost < 0){ showErr('inv-err', 'Enter what it costs per ' + unit + ' (0 if it is free).'); return; }
+  var qty = parseFloat($('inv-qty').value);
+  if(isNaN(qty)) qty = 0;
+  if(qty < 0){ showErr('inv-err', 'Quantity on hand can\'t be negative.'); return; }
+  // One catalog row per name: matching prices visit logs by
+  // name, so a duplicate name would make the price ambiguous.
+  var dupe = inventoryItems.filter(function(x){ return x.id !== inventoryEditId && chemNameKey(x.name) === chemNameKey(name); })[0];
+  if(dupe){ showErr('inv-err', 'You already stock "' + dupe.name + '" — edit that one instead, so visit logs price against one item.'); return; }
+  var restore = guardBtn($('btn-inv-save'));
+  if(!restore) return;
+  var row = { business_id: me.business_id, name: name, unit: unit, cost_per_unit: cost, quantity_on_hand: qty };
+  saveInventoryItem(inventoryEditId, row).then(function(r){
+    restore();
+    if(r && r.error){ showErr('inv-err', r.error.message || 'Could not save — try again.'); return; }
+    inventoryEditId = null;
+    loadInventoryItems().then(function(){ renderInventoryCatalog(); renderInventoryReport(); });
+  });
+}
+
+/* ----- Phase 42 amendment: Routes cost sort + customer-page
+   average (Carter, 2026-12-08) -----
+   The two tech-granted figures. Both read from the
+   customer_chem_costs() RPC (phase42.sql), which prices with
+   the same matching rule as the Office report and scopes a
+   tech caller to their assigned customers server-side. The
+   app never prices these client-side: the catalog is
+   owner-only, so a tech's browser could not compute them even
+   if it wanted to — it can only display the aggregates the
+   RPC hands back. */
+var dirSortMode = 'service'; // 'service' (the Phase 24 tiers) | 'chemcost'
+var dirChemCosts = null;     // customer_id -> Last-30-days matched total; null = not loaded
+var dirChemCostFailed = false;
+var dirChemCostSeq = 0;      // load generation; stale RPC returns are dropped
+
+// Pure: directory rows ordered by chemical cost, most
+// expensive first. costs maps customer_id -> matched total
+// for the period; a customer absent from the map (no priced
+// usage) sorts at $0. Name breaks ties, as in sortServiceRows.
+function sortDirRowsByChemCost(rows, costs){
+  return (rows || []).slice().sort(function(a, b){
+    var ca = (costs && costs[a.c.id]) || 0;
+    var cb = (costs && costs[b.c.id]) || 0;
+    if(cb !== ca) return cb - ca;
+    return String(a.name || '').localeCompare(String(b.name || ''));
+  });
+}
+// Pure: the customer page's rolling monthly average.
+// totalCost / firstUsageAt are the RPC's aggregate for ONE
+// customer over the last 90 days (null row = no priced usage
+// in the window). The divisor is honest about short history:
+// months covered = the calendar days from the first priced
+// usage through today, inclusive, divided by 30 — capped at
+// 90 days (the window itself) and never less than 1 month
+// once any usage exists, so a pool first serviced yesterday
+// averages at its full total rather than a 30x inflation.
+// Returns null when there is no priced usage — the caller
+// renders the app's honest blank ("—"), never a fake $0.
+function avgMonthlyChemCost(totalCost, firstUsageAt, now){
+  if(totalCost == null || !firstUsageAt) return null;
+  var first = new Date(firstUsageAt);
+  if(isNaN(first.getTime())) return null;
+  var covered = Math.round((dayStartOf(now || new Date()).getTime() - dayStartOf(first).getTime()) / 86400000) + 1;
+  if(covered < 1) covered = 1;
+  if(covered > 90) covered = 90;
+  var months = Math.max(1, covered / 30);
+  return roundCents((parseFloat(totalCost) || 0) / months);
+}
+// Pure: the average card's line — a money figure with its
+// basis stated, or the honest blank when nothing priced yet.
+function chemCostAvgHtml(avg){
+  if(avg == null) return '<p class="muted">— · No priced chemical usage logged for this pool yet.</p>';
+  return '<p><strong>' + money(avg) + '</strong> <span class="muted">per month, averaged from the chemical usage logged on this pool\'s visits over the last 90 days.</span></p>';
+}
+// Loads the Last-30-days per-customer totals for the Routes
+// sort (owner: every customer; tech: their assigned only —
+// the RPC scopes it). A failed load is flagged, never faked
+// as zeros (the Phase 21 rule).
+function loadDirChemCosts(){
+  var seq = ++dirChemCostSeq;
+  var bounds = scorecardPeriodBounds('30d', new Date());
+  sb.rpc('customer_chem_costs', { p_start: bounds.start.toISOString(), p_end: addDaysTo(bounds.end, 1).toISOString() }).then(function(r){
+    if(seq !== dirChemCostSeq) return;
+    if(!r || r.error){ dirChemCosts = null; dirChemCostFailed = true; drawDirectoryList(); return; }
+    var map = {};
+    (r.data || []).forEach(function(row){ map[row.customer_id] = roundCents(row.total_cost); });
+    dirChemCosts = map;
+    dirChemCostFailed = false;
+    drawDirectoryList();
+  });
+}
+// The customer page's bottom card. Visibility is
+// canUseDashboard — the dashboard card's own gate (owner: any
+// customer; tech: only customers assigned to them) — and the
+// RPC enforces the same scoping server-side, so the figure
+// cannot be pulled for someone else's customer either.
+function renderDetailChemCost(c){
+  var card = $('cd-chemcost-card');
+  if(!card || !me || !c) return;
+  var usable = canUseDashboard(c);
+  card.classList.toggle('hidden', !usable);
+  if(!usable) return;
+  var box = $('cd-chemcost');
+  box.innerHTML = '<p class="muted">Loading…</p>';
+  var end = dayStartOf(new Date());
+  var start = addDaysTo(end, -89); // last 90 days, the app's inclusive-window convention
+  sb.rpc('customer_chem_costs', { p_start: start.toISOString(), p_end: addDaysTo(end, 1).toISOString() }).then(function(r){
+    if(!detailCustomer || detailCustomer.id !== c.id) return; // detail moved on while loading
+    if(!r || r.error){
+      box.innerHTML = '<p class="muted">Couldn\'t load — check your connection and try again.</p>';
+      return;
+    }
+    var row = (r.data || []).filter(function(x){ return x.customer_id === c.id; })[0];
+    box.innerHTML = chemCostAvgHtml(row ? avgMonthlyChemCost(row.total_cost, row.first_usage_at, new Date()) : null);
+  });
+}
+
 /* ---------------- customer detail ---------------- */
 // Phase 36: the ONE edit path for the customer detail. The
 // header-row Edit button (btn-cd-edit-top, static markup in
@@ -4614,6 +5121,13 @@ function openCustomerDetail(c){
   renderDetailDevices(c);
   renderDetailMarkServiced(c);
   renderDetailLive(c);
+  // Phase 42 amendment: the bottom card — average monthly
+  // chemical cost. Guarded with typeof (the same pattern the
+  // app uses for cross-view calls, e.g. renderDirectory) so
+  // partial-scope test sandboxes that extract this function
+  // without the Phase 42 block don't fault; in the shipped
+  // app the function is always defined.
+  if(typeof renderDetailChemCost === 'function') renderDetailChemCost(c);
   window.scrollTo(0, 0);
 }
 $('btn-back-routes').addEventListener('click', function(){ detailCustomer = null; showTab('route'); });

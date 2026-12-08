@@ -180,6 +180,11 @@
         <h3>All customers</h3>
         <label for="dir-search">Search customers</label>
         <input id="dir-search" type="search" placeholder="Customer name or address">
+        <label for="dir-sort">Sort customers</label>
+        <select id="dir-sort">
+          <option value="service">Service order (overdue first)</option>
+          <option value="chemcost">Chemical cost — most expensive first</option>
+        </select>
         <div class="rowbtns hidden" id="dir-add-row"><button class="ghost" id="btn-dir-add">+ Add customer</button></div>
       </div>
       <div id="dir-list"></div>
@@ -391,6 +396,7 @@
         <button data-office="equipment">Equipment</button>
         <button data-office="reports">Reports</button>
         <button data-office="scorecards">Scorecards</button>
+        <button data-office="inventory">Inventory</button>
       </div>
 
       <div id="office-quotes">
@@ -515,6 +521,10 @@
       <div id="office-scorecards" class="hidden">
         <div id="scorecards-wrap"></div>
       </div>
+
+      <div id="office-inventory" class="hidden">
+        <div id="inventory-wrap"></div>
+      </div>
     </div>
 
     <!-- CUSTOMER DETAIL -->
@@ -607,6 +617,10 @@
       <div class="card">
         <h3>Visit history</h3>
         <div id="cd-history"></div>
+      </div>
+      <div class="card hidden" id="cd-chemcost-card">
+        <h3>Average monthly chemical cost</h3>
+        <div id="cd-chemcost"></div>
       </div>
     </div>
 
