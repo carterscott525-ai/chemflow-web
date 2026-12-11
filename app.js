@@ -3146,6 +3146,44 @@ function setArrivalMode(v){
     r.checked = (r.value === target);
   });
 }
+// Phase 45: the arrival notification CHANNEL — 'text' (text
+// only) or 'text_email' (text + email). 'text_email' is the
+// default and today's behavior; the choice persists as
+// customers.notify_arrival_channel and is enforced server-side
+// (visit-email suppresses the arrival email for 'text'; send-sms
+// is unaffected — text is part of both choices).
+function arrivalChannelValue(){
+  var r = document.querySelector('input[name="cf-arrival-channel"]:checked');
+  return r && r.value === 'text' ? 'text' : 'text_email';
+}
+function setArrivalChannel(v){
+  var target = v === 'text' ? 'text' : 'text_email';
+  Array.prototype.forEach.call(document.querySelectorAll('input[name="cf-arrival-channel"]'), function(r){
+    r.checked = (r.value === target);
+  });
+}
+// Phase 45: the texting hint under the arrival controls. Texts
+// only send once the business's texting registration is approved
+// with a number provisioned (the send-sms gate), so until then
+// the form points the owner at Settings → Texting. Mirrors the
+// server-side gate; reads the Phase 31 textingProfile.
+function arrivalTextingHintVisible(profile){
+  return !(profile && profile.status === 'approved' && profile.texting_phone_number);
+}
+function drawArrivalHint(){
+  var hint = $('cf-texting-hint');
+  if(hint) hint.classList.toggle('hidden', !arrivalTextingHintVisible(textingProfile));
+}
+var arrivalHintFetched = false;
+function ensureArrivalHint(){
+  drawArrivalHint();
+  if(!me || me.role !== 'owner' || textingProfile || arrivalHintFetched) return;
+  arrivalHintFetched = true;
+  sb.from('business_texting').select('*').eq('business_id', me.business_id).maybeSingle().then(function(r){
+    if(r && r.data) textingProfile = r.data;
+    drawArrivalHint();
+  });
+}
 function fillCustomerForm(c){
   editingCustomerId = c.id;
   $('cust-form-title').textContent = 'Edit customer';
@@ -3156,6 +3194,8 @@ function fillCustomerForm(c){
   $('cf-phmin').value = c.ph_min; $('cf-phmax').value = c.ph_max;
   $('cf-orpmin').value = c.orp_min; $('cf-orpmax').value = c.orp_max;
   setArrivalMode(c.notify_arrival_mode);
+  setArrivalChannel(c.notify_arrival_channel);
+  ensureArrivalHint();
   $('cf-notify-checkout').checked = c.notify_checkout_email !== false;
   $('cf-notify-dose').checked = c.notify_dose_email !== false;
   $('cf-notify-alerts').checked = c.notify_alert_email !== false;
@@ -3176,6 +3216,8 @@ function resetCustomerForm(){
   $('cf-orpmin').value = d.orp_min != null ? d.orp_min : 800;
   $('cf-orpmax').value = d.orp_max != null ? d.orp_max : 850;
   setArrivalMode('at');
+  setArrivalChannel('text_email');
+  ensureArrivalHint();
   $('cf-notify-checkout').checked = true;
   $('cf-notify-dose').checked = true;
   $('cf-notify-alerts').checked = true;
@@ -3198,6 +3240,7 @@ $('btn-cust-save').addEventListener('click', function(){
     orp_min: num('cf-orpmin') != null ? num('cf-orpmin') : 800,
     orp_max: num('cf-orpmax') != null ? num('cf-orpmax') : 850,
     notify_arrival_mode: arrivalModeValue(),
+    notify_arrival_channel: arrivalChannelValue(),
     notify_checkout_email: $('cf-notify-checkout').checked,
     notify_dose_email: $('cf-notify-dose').checked,
     notify_alert_email: $('cf-notify-alerts').checked
