@@ -720,7 +720,7 @@ function showTab(name){
     Array.prototype.forEach.call(document.querySelectorAll('.owner-card'), function(el){
       el.classList.toggle('hidden', !isOwner);
     });
-    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); }
+    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); renderBranding(); }
     renderDevices();
     renderQuoteReminders();
   }
@@ -3685,7 +3685,7 @@ function planAppliedLine(q){
 // no backend send.
 function quoteSummary(q){
   var cust = customersCache.filter(function(x){ return x.id === q.customer_id; })[0];
-  var lines = ['Quote from ' + (business ? business.name : 'ChemFlow')];
+  var lines = ['Quote from ' + (business ? brandNameOf(business) : 'ChemFlow')];
   lines.push('For: ' + (cust ? cust.name : 'Customer'));
   lines.push(q.title + ' — ' + money(q.amount));
   if(q.details) lines.push(q.details);
@@ -3702,7 +3702,7 @@ function quoteForwardLinks(q){
   return {
     sms: 'sms:?&body=' + encodeURIComponent(body),
     mail: 'mailto:' + (cust && cust.email ? cust.email : '') +
-      '?subject=' + encodeURIComponent('Your ChemFlow quote from ' + (business ? business.name : 'ChemFlow')) +
+      '?subject=' + encodeURIComponent('Your ChemFlow quote from ' + (business ? brandNameOf(business) : 'ChemFlow')) +
       '&body=' + encodeURIComponent(body)
   };
 }
@@ -3818,11 +3818,12 @@ function buildQuoteTechFilter(){
 }
 function drawQuotesList(){
   var listEl = $('quotes-list');
-  if(!quotesListCache.length){ listEl.innerHTML = '<div class="card"><p class="muted">' + esc(officeEmptyText('quotes', me.role)) + '</p></div>'; return; }
+  var head = brandHeaderHtml();
+  if(!quotesListCache.length){ listEl.innerHTML = head + '<div class="card"><p class="muted">' + esc(officeEmptyText('quotes', me.role)) + '</p></div>'; return; }
   var f = currentQuoteFilters();
   var list = quotesListCache.filter(function(q){ return quoteMatchesFilters(q, f); });
-  if(!list.length){ listEl.innerHTML = '<div class="card"><p class="muted">No quotes match.</p></div>'; return; }
-  listEl.innerHTML = list.map(function(q){
+  if(!list.length){ listEl.innerHTML = head + '<div class="card"><p class="muted">No quotes match.</p></div>'; return; }
+  listEl.innerHTML = head + list.map(function(q){
     var acts = '';
     if(me.role === 'owner'){
       if(q.status === 'draft') acts += '<button class="ghost small" data-qact="send" data-q="' + q.id + '">Mark sent</button>';
@@ -4203,7 +4204,7 @@ function renderInvoices(){
     if(r.error){ $('invoices-list').innerHTML = '<div class="card"><p class="muted">Could not load invoices (offline?).</p></div>'; return; }
     var unpaid = list.filter(function(i){ return i.status === 'unpaid'; });
     var total = unpaid.reduce(function(s, i){ return s + parseFloat(i.amount || 0); }, 0);
-    var html = '<div class="card"><h3>Unpaid: ' + money(total) + '</h3><div class="muted">' + unpaid.length + ' unpaid invoice(s)</div></div>';
+    var html = brandHeaderHtml() + '<div class="card"><h3>Unpaid: ' + money(total) + '</h3><div class="muted">' + unpaid.length + ' unpaid invoice(s)</div></div>';
     if(!list.length) html += '<div class="card"><p class="muted">' + esc(officeEmptyText('invoices', me.role)) + '</p></div>';
     html += list.map(function(i){
       var acts = '';
@@ -5590,7 +5591,7 @@ function renderDetailDashboard(c){
     : 'The dashboard address is created automatically — it will appear here once this customer has one.';
   showOk('cd-share-ok','');
   var first = (c.name || '').split(' ')[0] || 'there';
-  var msg = 'Hi ' + first + ', here is your pool dashboard from ' + (business ? business.name : 'ChemFlow') + ': ' + link + ' — live readings and visit updates, no login needed.';
+  var msg = 'Hi ' + first + ', here is your pool dashboard from ' + (business ? brandNameOf(business) : 'ChemFlow') + ': ' + link + ' — live readings and visit updates, no login needed.';
   $('cd-share-sms').href = 'sms:?&body=' + encodeURIComponent(msg);
   $('cd-share-mail').href = 'mailto:' + encodeURIComponent(c.email || '') +
     '?subject=' + encodeURIComponent('Your pool dashboard') + '&body=' + encodeURIComponent(msg);
@@ -7701,6 +7702,138 @@ $('btn-dev-add').addEventListener('click', function(){
       showOk('dev-ok', pairVerdictText({ kind: 'added' }));
       renderDevices();
     }).catch(function(){ showErr('dev-err', pairVerdictText({ kind: 'save-failed' })); });
+  });
+});
+
+/* ---------------- Phase 48: owner branding ----------------
+   Settings → Branding (owner-card): the business's customer-
+   facing identity — icon, brand name, accent color. The brand
+   name is the name customers see (dashboard header, texts,
+   visit emails, forwarded quotes) with the business name as
+   the fallback everywhere; it is NOT the legal name, which the
+   texting registration keeps separately. The icon lives in the
+   public business-logos bucket (a logo is a public asset by
+   nature — the token-signed path stays reserved for visit
+   photos); its writes are owner-only in the bucket policies
+   and businesses updates are owner-only in RLS, and every
+   handler here re-checks the role on top of the hidden card. */
+var BRAND_DEFAULT_COLOR = '#0a7ea4';
+var BRAND_LOGO_MAX_BYTES = 1048576;
+function brandNameOf(biz){
+  if(!biz) return '';
+  var b = String(biz.brand_name || '').trim();
+  return b || String(biz.name || '');
+}
+function brandColorValid(v){ return /^#[0-9a-fA-F]{6}$/.test(String(v || '').trim()); }
+function brandColorOf(biz){
+  return biz && brandColorValid(biz.brand_color) ? String(biz.brand_color).trim().toLowerCase() : BRAND_DEFAULT_COLOR;
+}
+function brandLogoUrl(biz){
+  if(!biz || !biz.logo_path) return '';
+  var r = sb.storage.from('business-logos').getPublicUrl(biz.logo_path);
+  return (r && r.data && r.data.publicUrl) || '';
+}
+// One verdict for a picked file: { ext } when it can go up,
+// { error } with plain wording when it cannot. The same limits
+// are enforced again by the bucket itself.
+function brandLogoCheck(file){
+  if(!file) return { error: 'Choose an image file first.' };
+  var exts = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
+  if(!exts[file.type]) return { error: 'That file is not an image we can use — pick a PNG, JPG or WebP.' };
+  if(file.size > BRAND_LOGO_MAX_BYTES) return { error: 'That image is over 1 MB — pick a smaller one.' };
+  return { ext: exts[file.type] };
+}
+// The identity header on the quote / invoice lists: the icon
+// and (when set) the brand name. Empty when the business has
+// neither, so untouched businesses see the lists as before.
+function brandHeaderHtml(){
+  var url = brandLogoUrl(business);
+  var name = business && business.brand_name ? brandNameOf(business) : '';
+  if(!url && !name) return '';
+  return '<div class="card brandhead">' +
+    (url ? '<img src="' + esc(url) + '" alt="">' : '') +
+    (name ? '<div class="brandhead-name">' + esc(name) + '</div>' : '') + '</div>';
+}
+function renderBranding(){
+  if(!me || me.role !== 'owner') return;
+  if(!$('branding-card')) return;
+  if($('brand-name')) $('brand-name').value = (business && business.brand_name) || '';
+  var c = brandColorOf(business);
+  if($('brand-color')) $('brand-color').value = c;
+  if($('brand-color-hex')) $('brand-color-hex').value = c;
+  drawBrandingPreview();
+}
+function drawBrandingPreview(){
+  var url = brandLogoUrl(business);
+  var prev = $('brand-preview'), img = $('brand-logo-img'), none = $('brand-nologo'), rm = $('btn-brand-remove');
+  if(prev) prev.classList.toggle('hidden', !url);
+  if(img && url) img.src = url;
+  if(none) none.classList.toggle('hidden', !!url);
+  if(rm) rm.classList.toggle('hidden', !url);
+}
+if($('brand-color')) $('brand-color').addEventListener('input', function(){
+  if($('brand-color-hex')) $('brand-color-hex').value = $('brand-color').value;
+});
+if($('brand-color-hex')) $('brand-color-hex').addEventListener('input', function(){
+  var v = $('brand-color-hex').value.trim();
+  if(brandColorValid(v) && $('brand-color')) $('brand-color').value = v.toLowerCase();
+});
+if($('btn-brand-upload')) $('btn-brand-upload').addEventListener('click', function(){
+  showErr('brand-err', ''); showOk('brand-ok', '');
+  if(!me || me.role !== 'owner'){ showErr('brand-err', 'Only the business owner can change branding.'); return; }
+  var input = $('brand-logo-file');
+  var file = input && input.files && input.files[0];
+  var verdict = brandLogoCheck(file);
+  if(verdict.error){ showErr('brand-err', verdict.error); return; }
+  var btn = $('btn-brand-upload');
+  var restore = guardBtn(btn);
+  var path = me.business_id + '/logo-' + Date.now() + '.' + verdict.ext;
+  var old = business && business.logo_path;
+  sb.storage.from('business-logos').upload(path, file, { contentType: file.type }).then(function(up){
+    if(up.error) throw up.error;
+    return sb.from('businesses').update({ logo_path: path }).eq('id', me.business_id);
+  }).then(function(r){
+    if(r && r.error) throw r.error;
+    business.logo_path = path;
+    if(old && old !== path) sb.storage.from('business-logos').remove([old]);
+    if(input) input.value = '';
+    drawBrandingPreview();
+    showOk('brand-ok', 'Icon saved — it now appears on your customers\u2019 dashboard and your quotes and invoices.');
+  }).catch(function(){
+    showErr('brand-err', 'That upload did not go through — check your connection and try again.');
+  }).then(function(){ if(restore) restore(); });
+});
+if($('btn-brand-remove')) $('btn-brand-remove').addEventListener('click', function(){
+  showErr('brand-err', ''); showOk('brand-ok', '');
+  if(!me || me.role !== 'owner'){ showErr('brand-err', 'Only the business owner can change branding.'); return; }
+  var old = business && business.logo_path;
+  if(!old) return;
+  var btn = $('btn-brand-remove');
+  var restore = guardBtn(btn);
+  sb.from('businesses').update({ logo_path: null }).eq('id', me.business_id).then(function(r){
+    if(r && r.error) throw r.error;
+    business.logo_path = null;
+    sb.storage.from('business-logos').remove([old]);
+    drawBrandingPreview();
+    showOk('brand-ok', 'Icon removed.');
+  }).catch(function(){
+    showErr('brand-err', 'That did not save — check your connection and try again.');
+  }).then(function(){ if(restore) restore(); });
+});
+if($('btn-brand-save')) $('btn-brand-save').addEventListener('click', function(){
+  showErr('brand-err', ''); showOk('brand-ok', '');
+  if(!me || me.role !== 'owner'){ showErr('brand-err', 'Only the business owner can change branding.'); return; }
+  var hex = (($('brand-color-hex').value || '').trim() || $('brand-color').value || '').trim();
+  if(!brandColorValid(hex)){ showErr('brand-err', 'Enter the color as a # plus six digits, like #0a7ea4.'); return; }
+  var name = ($('brand-name').value || '').trim();
+  var btn = $('btn-brand-save');
+  var restore = guardBtn(btn);
+  sb.from('businesses').update({ brand_name: name || null, brand_color: hex.toLowerCase() }).eq('id', me.business_id).then(function(r){
+    if(restore) restore();
+    if(r && r.error){ showErr('brand-err', 'Could not save branding: ' + r.error.message); return; }
+    business.brand_name = name || null;
+    business.brand_color = hex.toLowerCase();
+    showOk('brand-ok', 'Branding saved.');
   });
 });
 
