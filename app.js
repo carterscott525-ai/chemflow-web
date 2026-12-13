@@ -720,7 +720,7 @@ function showTab(name){
     Array.prototype.forEach.call(document.querySelectorAll('.owner-card'), function(el){
       el.classList.toggle('hidden', !isOwner);
     });
-    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); renderBranding(); renderTextTemplates(); }
+    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); renderBranding(); renderTextTemplates(); renderAgentSettings(); }
     renderDevices();
     renderQuoteReminders();
   }
@@ -3547,6 +3547,11 @@ function fillOfficeForms(){
   $('jf-types').innerHTML = types.map(function(t){ return '<option value="' + esc(t) + '">'; }).join('');
   var isOwner = me.role === 'owner';
   ['quote-form-card','job-form-card','invoice-form-card','equip-form-card'].forEach(function(id){ $(id).classList.toggle('hidden', !isOwner); });
+  // Phase 50: the Agent inbox is owner-only — techs do not
+  // even get the pill (the section renderer refuses them too,
+  // and RLS gives them no read on the conversation tables).
+  var agentPill = $('office-pill-agent');
+  if(agentPill) agentPill.classList.toggle('hidden', !isOwner);
 }
 function renderOffice(){
   loadCustomersCache().then(function(){
@@ -3560,7 +3565,7 @@ function setOfficeSection(name){
   Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), function(b){
     b.classList.toggle('active', b.getAttribute('data-office') === name);
   });
-  ['quotes','jobs','invoices','equipment','reports','scorecards','inventory'].forEach(function(s){
+  ['quotes','jobs','invoices','equipment','reports','scorecards','inventory','agent'].forEach(function(s){
     $('office-' + s).classList.toggle('hidden', s !== name);
   });
   if(name === 'quotes') renderQuotes();
@@ -3570,6 +3575,7 @@ function setOfficeSection(name){
   if(name === 'reports') renderReports();
   if(name === 'scorecards') renderScorecards();
   if(name === 'inventory') renderInventory();
+  if(name === 'agent') renderAgentInbox();
 }
 Array.prototype.forEach.call(document.querySelectorAll('#office-pills button'), function(b){
   b.addEventListener('click', function(){ setOfficeSection(b.getAttribute('data-office')); });
@@ -7988,6 +7994,257 @@ if($('btn-tpl-save')) $('btn-tpl-save').addEventListener('click', function(){
     showOk('tpl-ok', 'Text wording saved.');
   });
 });
+
+/* ---------------- Phase 50: owner-customized AI agent, part 1 -----
+   Settings → AI agent (owner-card) + Office → Agent inbox.
+   PART 1 IS CONFIGURATION + THE CONVERSATION STORE ONLY: the
+   owner sets the agent's name, tone and the business facts it
+   may speak from (business_agent, phase50.sql), and the inbox
+   shows the conversations the agent holds with leads and
+   customers (agent_conversations / agent_messages). There is
+   deliberately NO sending or replying engine in this part and
+   no compose box in the inbox: the engine is Part 2 — it needs
+   a platform key decision from Carter and a business whose
+   texting registration is approved — and it will write into
+   these same tables, honoring the conversation status ('owner'
+   means the owner has taken over and the agent stays silent)
+   and the STOP opt-out the carriers enforce on every send.
+   Outreach stays consent-only: the agent talks to leads who
+   inquired or asked to be contacted, never cold lists. Both
+   agent toggles default OFF, so an untouched business behaves
+   exactly as before. Owner-only end to end: the card is an
+   owner-card, the Office pill is hidden for techs, every
+   renderer and handler below re-checks the role, and RLS
+   gives techs no policy on any of the three tables. */
+var AGENT_NAME_MAX = 60;
+var AGENT_FACT_MAX = 2000;
+var AGENT_TONES = ['friendly', 'professional', 'casual'];
+function agentToneDescription(tone){
+  if(tone === 'professional') return 'Polished and to the point — all business.';
+  if(tone === 'casual') return 'Relaxed and easy-going — like texting a neighbor.';
+  return 'Warm and helpful — like a good front desk.';
+}
+// One verdict for the agent form: { value } with the fields to
+// upsert (blank name / facts → null, tone normalized to one of
+// the three, toggles as booleans), or { error } as a full
+// sentence for the card's error line.
+function agentConfigCheck(input){
+  input = input || {};
+  var name = String(input.agent_name == null ? '' : input.agent_name).trim();
+  if(name.length > AGENT_NAME_MAX) return { error: 'The agent name is over the ' + AGENT_NAME_MAX + '-character limit.' };
+  var tone = AGENT_TONES.indexOf(input.tone) >= 0 ? input.tone : 'friendly';
+  var labels = { services: 'Services', service_area: 'Service area', pricing: 'Pricing', hours: 'Hours' };
+  var facts = {};
+  for(var key in labels){
+    var v = String(input[key] == null ? '' : input[key]).trim();
+    if(v.length > AGENT_FACT_MAX) return { error: 'The ' + labels[key] + ' notes are over the ' + AGENT_FACT_MAX + '-character limit.' };
+    facts[key] = v || null;
+  }
+  return { value: {
+    agent_name: name || null,
+    tone: tone,
+    services: facts.services,
+    service_area: facts.service_area,
+    pricing: facts.pricing,
+    hours: facts.hours,
+    lead_reply_on: !!input.lead_reply_on,
+    customer_qa_on: !!input.customer_qa_on
+  } };
+}
+var agentConfig = null;
+function renderAgentSettings(){
+  if(!me || me.role !== 'owner') return;
+  if(!$('agent-card')) return;
+  drawAgentToneDesc();
+  sb.from('business_agent').select('agent_name,tone,services,service_area,pricing,hours,lead_reply_on,customer_qa_on').eq('business_id', me.business_id).maybeSingle().then(function(r){
+    agentConfig = (r && r.data) || null;
+    var c = agentConfig || {};
+    if($('agent-name')) $('agent-name').value = c.agent_name || '';
+    if($('agent-tone')) $('agent-tone').value = AGENT_TONES.indexOf(c.tone) >= 0 ? c.tone : 'friendly';
+    drawAgentToneDesc();
+    if($('agent-services')) $('agent-services').value = c.services || '';
+    if($('agent-area')) $('agent-area').value = c.service_area || '';
+    if($('agent-pricing')) $('agent-pricing').value = c.pricing || '';
+    if($('agent-hours')) $('agent-hours').value = c.hours || '';
+    if($('agent-lead-reply')) $('agent-lead-reply').checked = !!c.lead_reply_on;
+    if($('agent-qa')) $('agent-qa').checked = !!c.customer_qa_on;
+  });
+}
+function drawAgentToneDesc(){
+  var d = $('agent-tone-desc'), sel = $('agent-tone');
+  if(d && sel) d.textContent = agentToneDescription(sel.value);
+}
+if($('agent-tone')) $('agent-tone').addEventListener('change', drawAgentToneDesc);
+if($('btn-agent-save')) $('btn-agent-save').addEventListener('click', function(){
+  showErr('agent-err', ''); showOk('agent-ok', '');
+  if(!me || me.role !== 'owner'){ showErr('agent-err', 'Only the business owner can set up the agent.'); return; }
+  var verdict = agentConfigCheck({
+    agent_name: $('agent-name') ? $('agent-name').value : '',
+    tone: $('agent-tone') ? $('agent-tone').value : 'friendly',
+    services: $('agent-services') ? $('agent-services').value : '',
+    service_area: $('agent-area') ? $('agent-area').value : '',
+    pricing: $('agent-pricing') ? $('agent-pricing').value : '',
+    hours: $('agent-hours') ? $('agent-hours').value : '',
+    lead_reply_on: $('agent-lead-reply') ? $('agent-lead-reply').checked : false,
+    customer_qa_on: $('agent-qa') ? $('agent-qa').checked : false
+  });
+  if(verdict.error){ showErr('agent-err', verdict.error); return; }
+  var row = Object.assign({ business_id: me.business_id, updated_at: new Date().toISOString() }, verdict.value);
+  var btn = $('btn-agent-save');
+  var restore = guardBtn(btn);
+  sb.from('business_agent').upsert(row, { onConflict: 'business_id' }).then(function(r){
+    if(restore) restore();
+    if(r && r.error){ showErr('agent-err', 'Could not save your agent setup: ' + r.error.message); return; }
+    agentConfig = Object.assign({}, agentConfig || {}, row);
+    showOk('agent-ok', 'Agent setup saved.');
+  });
+});
+
+/* ----- Phase 50: Office → Agent inbox (owner-only) -----
+   The conversation side of the agent: a list of the business's
+   agent conversations, newest activity first, and a thread
+   view with the takeover controls. The pill that leads here is
+   hidden for techs (fillOfficeForms), the renderers refuse
+   them anyway, and RLS gives them no read on either table.
+   There is NO compose box: until the Part 2 engine exists,
+   nothing sends from this screen — the only writes here are
+   the conversation status changes the owner makes. */
+var agentOpenConversationId = null;
+function agentConversationTitle(conv){
+  if(!conv) return 'Conversation';
+  return String(conv.contact_name || '').trim() ||
+         String(conv.contact_phone || '').trim() ||
+         String(conv.contact_email || '').trim() ||
+         'Unknown contact';
+}
+function agentStatusLabel(status){
+  if(status === 'owner') return 'You took over';
+  if(status === 'closed') return 'Closed';
+  return 'Agent is handling';
+}
+function agentChannelLabel(channel){
+  return channel === 'email' ? 'Email' : 'Text';
+}
+function agentMessageWho(msg, agentName){
+  if(!msg) return '';
+  if(msg.sender === 'agent') return agentName || 'Your agent';
+  if(msg.sender === 'owner') return 'You';
+  if(msg.sender === 'lead') return 'Lead';
+  if(msg.sender === 'customer') return 'Customer';
+  return '';
+}
+function agentWhenText(iso){
+  if(!iso) return '';
+  var d = new Date(iso);
+  if(isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+function agentConversationRowHtml(conv){
+  var when = agentWhenText(conv.last_message_at || conv.created_at);
+  return '<div class="card agentconv" data-agent-conv="' + esc(conv.id) + '">' +
+    '<div class="agentconv-top"><b>' + esc(agentConversationTitle(conv)) + '</b>' +
+    (when ? '<span class="muted">' + esc(when) + '</span>' : '') + '</div>' +
+    '<div class="muted">' + esc(agentChannelLabel(conv.channel)) + ' · ' + esc(agentStatusLabel(conv.status)) + '</div>' +
+    '</div>';
+}
+function renderAgentInbox(){
+  var wrap = $('agent-inbox-wrap');
+  if(!wrap) return;
+  if(!me || me.role !== 'owner'){ wrap.innerHTML = ''; return; }
+  var thread = $('agent-thread-wrap');
+  if(thread){ thread.classList.add('hidden'); thread.innerHTML = ''; }
+  agentOpenConversationId = null;
+  wrap.innerHTML = '<div class="card"><p class="muted">Loading conversations…</p></div>';
+  sb.from('agent_conversations').select('id,channel,contact_name,contact_phone,contact_email,status,last_message_at,created_at')
+    .eq('business_id', me.business_id)
+    .order('last_message_at', { ascending: false, nullsFirst: false })
+    .order('created_at', { ascending: false })
+    .then(function(r){
+      // A failed query must never read as "no conversations"
+      // (the Phase 21 rule): say so instead.
+      if(!r || r.error){
+        wrap.innerHTML = '<div class="card"><p class="muted">Couldn\'t load conversations — check your connection and try again.</p></div>';
+        return;
+      }
+      var rows = r.data || [];
+      if(!rows.length){
+        wrap.innerHTML = '<div class="card"><p class="muted">No agent conversations yet — they\'ll appear here when your agent starts talking with leads and customers.</p></div>';
+        return;
+      }
+      wrap.innerHTML = rows.map(agentConversationRowHtml).join('');
+      Array.prototype.forEach.call(wrap.querySelectorAll('[data-agent-conv]'), function(el){
+        el.addEventListener('click', function(){ openAgentConversation(el.getAttribute('data-agent-conv')); });
+      });
+    });
+}
+function agentThreadHtml(conv, messages){
+  var name = (agentConfig && agentConfig.agent_name) || '';
+  var out = '<div class="card">' +
+    '<button class="ghost small" id="btn-agent-back">← Back to conversations</button>' +
+    '<h3 style="margin-top:10px;">' + esc(agentConversationTitle(conv)) + '</h3>' +
+    '<p class="muted">' + esc(agentChannelLabel(conv.channel)) + ' · ' + esc(agentStatusLabel(conv.status)) + '</p>';
+  if(!messages.length){
+    out += '<p class="muted">No messages in this conversation yet.</p>';
+  } else {
+    out += messages.map(function(m){
+      var when = agentWhenText(m.created_at);
+      return '<div class="agentmsg">' +
+        '<div class="muted">' + esc(agentMessageWho(m, name)) + (when ? ' · ' + esc(when) : '') + '</div>' +
+        '<div>' + esc(m.body || '') + '</div></div>';
+    }).join('');
+  }
+  // The takeover controls are the only writes on this screen:
+  // Take over silences the agent (status 'owner'), Hand back
+  // returns the conversation to it, Close ends it for good.
+  out += '<div class="rowbtns">';
+  if(conv.status === 'open') out += '<button class="primary" data-agent-action="takeover">Take over</button>';
+  if(conv.status === 'owner') out += '<button class="primary" data-agent-action="handback">Hand back to agent</button>';
+  if(conv.status !== 'closed') out += '<button class="ghost" data-agent-action="close">Close conversation</button>';
+  out += '</div><div class="err" id="agent-thread-err"></div></div>';
+  return out;
+}
+function openAgentConversation(id){
+  if(!me || me.role !== 'owner') return;
+  var wrap = $('agent-thread-wrap');
+  if(!wrap) return;
+  agentOpenConversationId = id;
+  wrap.classList.remove('hidden');
+  wrap.innerHTML = '<div class="card"><p class="muted">Loading conversation…</p></div>';
+  sb.from('agent_conversations').select('id,channel,contact_name,contact_phone,contact_email,status,last_message_at,created_at')
+    .eq('id', id).eq('business_id', me.business_id).maybeSingle()
+    .then(function(r){
+      if(!r || r.error || !r.data){
+        wrap.innerHTML = '<div class="card"><p class="muted">Couldn\'t load that conversation — check your connection and try again.</p></div>';
+        return;
+      }
+      var conv = r.data;
+      sb.from('agent_messages').select('id,direction,sender,body,created_at')
+        .eq('conversation_id', id).order('created_at', { ascending: true })
+        .then(function(mr){
+          var messages = (mr && !mr.error && mr.data) || [];
+          wrap.innerHTML = agentThreadHtml(conv, messages);
+          wireAgentThread(conv);
+        });
+    });
+}
+function wireAgentThread(conv){
+  var back = $('btn-agent-back');
+  if(back) back.addEventListener('click', function(){ renderAgentInbox(); });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-agent-action]'), function(b){
+    b.addEventListener('click', function(){
+      var action = b.getAttribute('data-agent-action');
+      var next = action === 'takeover' ? 'owner' : (action === 'handback' ? 'open' : 'closed');
+      setAgentConversationStatus(conv.id, next);
+    });
+  });
+}
+function setAgentConversationStatus(id, status){
+  if(!me || me.role !== 'owner'){ showErr('agent-thread-err', 'Only the business owner can manage agent conversations.'); return; }
+  sb.from('agent_conversations').update({ status: status }).eq('id', id).eq('business_id', me.business_id).then(function(r){
+    if(r && r.error){ showErr('agent-thread-err', 'Could not update that conversation: ' + r.error.message); return; }
+    openAgentConversation(id);
+  });
+}
 
 /* ---------------- settings: defaults + service types ---------------- */
 function renderDefaults(){
