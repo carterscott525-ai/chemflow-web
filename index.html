@@ -769,6 +769,39 @@
         <div class="ok" id="txt-ok"></div>
         <div class="err" id="txt-err"></div>
       </div>
+      <div class="card owner-card" id="templates-card">
+        <h3>Text message templates</h3>
+        <p class="muted">Rewrite the wording of the texts your customers get. Leave a message blank to keep the standard wording — the preview under each box shows exactly what customers receive. Your carrier filing uses the standard wording — edits are fine, just keep the business name in every message.</p>
+        <p class="muted">Placeholders you can use: <b>{first_name}</b> the customer's first name · <b>{tech_name}</b> the technician's name · <b>{business}</b> your brand name (must appear in every message) · <b>{dashboard_link}</b> the customer's private dashboard link · <b>{added}</b> the chemicals-added line (service complete only) · <b>{dose_minutes}</b> the dose length in minutes (chlorine dose only). If a message leaves out {dashboard_link}, the link is added at the end for you. Replying STOP or HELP is handled by the carriers — it is not part of the wording.</p>
+        <label for="tpl-enroute">On my way heads-up</label>
+        <p class="muted">Sent when your tech taps On my way, for customers whose arrival text is set to before arrival.</p>
+        <textarea id="tpl-enroute" rows="3" maxlength="480" placeholder="Hi {first_name}! {tech_name} from {business} will arrive within 15-20 minutes to service your pool"></textarea>
+        <div class="rowbtns"><span class="muted" id="tpl-count-enroute">0 / 480</span><button class="ghost small" id="btn-tpl-reset-enroute">Reset to standard wording</button></div>
+        <p class="muted" id="tpl-preview-enroute"></p>
+        <label for="tpl-checkin">Arrival</label>
+        <p class="muted">Sent when your tech checks in, for customers whose arrival text is set to at arrival.</p>
+        <textarea id="tpl-checkin" rows="3" maxlength="480" placeholder="{business}: Hi {first_name}, {tech_name} is here to service your pool."></textarea>
+        <div class="rowbtns"><span class="muted" id="tpl-count-checkin">0 / 480</span><button class="ghost small" id="btn-tpl-reset-checkin">Reset to standard wording</button></div>
+        <p class="muted" id="tpl-preview-checkin"></p>
+        <label for="tpl-checkout">Service complete</label>
+        <p class="muted">Sent when a visit is checked out, unless the customer turned completion texts off.</p>
+        <textarea id="tpl-checkout" rows="3" maxlength="480" placeholder="{business}: Hi {first_name}, your pool service is complete. Thank you! {added}"></textarea>
+        <div class="rowbtns"><span class="muted" id="tpl-count-checkout">0 / 480</span><button class="ghost small" id="btn-tpl-reset-checkout">Reset to standard wording</button></div>
+        <p class="muted" id="tpl-preview-checkout"></p>
+        <label for="tpl-dose">Chlorine dose</label>
+        <p class="muted">Sent when the system adds chlorine to a pool, for customers with dose notifications on.</p>
+        <textarea id="tpl-dose" rows="3" maxlength="480" placeholder="{business}: Hi {first_name}, your system just added chlorine to your pool ({dose_minutes} min dose)."></textarea>
+        <div class="rowbtns"><span class="muted" id="tpl-count-dose">0 / 480</span><button class="ghost small" id="btn-tpl-reset-dose">Reset to standard wording</button></div>
+        <p class="muted" id="tpl-preview-dose"></p>
+        <label for="tpl-alert">Low chlorine alert</label>
+        <p class="muted">Sent when a pool's chlorine runs low, for customers with problem alerts on.</p>
+        <textarea id="tpl-alert" rows="3" maxlength="480" placeholder="{business}: Hi {first_name}, your pool's chlorine is running low. We're already on it — no action needed from you."></textarea>
+        <div class="rowbtns"><span class="muted" id="tpl-count-alert">0 / 480</span><button class="ghost small" id="btn-tpl-reset-alert">Reset to standard wording</button></div>
+        <p class="muted" id="tpl-preview-alert"></p>
+        <button class="primary" id="btn-tpl-save">Save text wording</button>
+        <div class="ok" id="tpl-ok"></div>
+        <div class="err" id="tpl-err"></div>
+      </div>
       <div class="card owner-card">
         <h3>Service types</h3>
         <div id="types-list"></div>
