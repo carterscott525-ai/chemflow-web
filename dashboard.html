@@ -30,6 +30,11 @@
   .logo { width: 44px; height: 44px; border-radius: 12px; flex: none; display: grid; place-items: center;
           background: linear-gradient(135deg, var(--brand), var(--brand2)); }
   .logo svg { width: 22px; height: 22px; }
+  /* Phase 48: when the business has uploaded a logo it replaces
+     the droplet tile — shown whole (contain) on white, since most
+     business logos are drawn for a light background. */
+  .logo.haslogo { background: #fff; border: 1px solid var(--line); overflow: hidden; }
+  .logo img { width: 100%; height: 100%; object-fit: contain; display: block; }
   .wrap { max-width: 1040px; margin: 0 auto; padding: 0 16px; }
   header .wrap { padding: 0; }
   .brand { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--brand2); font-weight: 600; }
@@ -80,7 +85,7 @@
 <body>
 <header><div class="wrap">
   <div class="head">
-    <div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.7c-3.3 4-6 7.4-6 10.8a6 6 0 0 0 12 0c0-3.4-2.7-6.8-6-10.8z"/></svg></div>
+    <div class="logo" id="brandlogo"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.7c-3.3 4-6 7.4-6 10.8a6 6 0 0 0 12 0c0-3.4-2.7-6.8-6-10.8z"/></svg></div>
     <div>
       <div class="brand" id="brandline">Genesis ChemFlo</div>
       <h1 id="title">Your Pool</h1>
@@ -132,6 +137,57 @@ function addedText(chems) {
 function when(ms) { if (!ms) return '—'; var d = new Date(ms); return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }); }
 function ago(ms) { if (!ms) return ''; var m = Math.round((Date.now() - ms) / 60000); if (m < 60) return m + ' min ago'; var h = Math.round(m / 60); if (h < 48) return h + ' hr ago'; return Math.round(h / 24) + ' days ago'; }
 function css(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+
+/* Phase 48: owner branding. The RPC hands back the business's
+   brand color + logo path; the color drives the --brand /
+   --brand2 accents and the logo replaces the droplet tile.
+   A very light color would leave white button text and the
+   brand line unreadable, so anything past the luminance cap is
+   darkened for use — the owner's hue, at a readable depth. */
+function brandHexOk(v) { return /^#[0-9a-fA-F]{6}$/.test(String(v || '')); }
+function brandLum(hex) {
+  var n = parseInt(hex.slice(1), 16);
+  return (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+}
+function brandScale(hex, f) {
+  var n = parseInt(hex.slice(1), 16);
+  function ch(v) { v = Math.max(0, Math.min(255, Math.round(v * f))); return (v < 16 ? '0' : '') + v.toString(16); }
+  return '#' + ch((n >> 16) & 255) + ch((n >> 8) & 255) + ch(n & 255);
+}
+function brandLighten(hex, f) {
+  var n = parseInt(hex.slice(1), 16);
+  function ch(v) { v = Math.round(v + (255 - v) * f); return (v < 16 ? '0' : '') + v.toString(16); }
+  return '#' + ch((n >> 16) & 255) + ch((n >> 8) & 255) + ch(n & 255);
+}
+function brandAccent(hex) {
+  if (!brandHexOk(hex)) return null;
+  var c = String(hex).toLowerCase();
+  return brandLum(c) > 0.6 ? brandScale(c, 0.55) : c;
+}
+function brandAccent2(hex) {
+  var a = brandAccent(hex);
+  if (!a) return null;
+  var l = brandLighten(a, 0.25);
+  return brandLum(l) > 0.6 ? a : l;
+}
+function applyBrand(d) {
+  var a = brandAccent(d.brandColor), a2 = brandAccent2(d.brandColor);
+  if (a) {
+    document.documentElement.style.setProperty('--brand', a);
+    document.documentElement.style.setProperty('--brand2', a2);
+  }
+  if (d.logoUrl) {
+    var box = document.getElementById('brandlogo');
+    if (box) {
+      box.innerHTML = '';
+      box.classList.add('haslogo');
+      var img = document.createElement('img');
+      img.src = d.logoUrl;
+      img.alt = (d.brandName || 'Business') + ' logo';
+      box.appendChild(img);
+    }
+  }
+}
 
 function rate(v, min, max) {
   if (v === null || v === undefined) return 'na';
@@ -221,6 +277,14 @@ function mergeData(base, live, days) {
             technician: cust.technician,
             dispenser: !!(base.device && base.device.dispenser_device_id) },
     businessName: (base.business && base.business.name) || '',
+    // Phase 48: the business's customer-facing identity. The
+    // brand name wins when set (the business name is the
+    // fallback); the logo is a plain public URL; the color is
+    // applied by applyBrand with a readability guard.
+    brandName: (base.business && (base.business.brandName || base.business.name)) || '',
+    brandColor: (base.business && base.business.brandColor) || '',
+    logoUrl: (base.business && base.business.logoPath)
+      ? CF.url + '/storage/v1/object/public/business-logos/' + base.business.logoPath : '',
     limits: limits,
     latest: (live && live.latest) || {},
     readings: (live && live.readings) || [],
@@ -306,7 +370,11 @@ function showError(msg) {
 function render(d) {
   if (!d || d.error) { showError(d ? d.error : 'No data.'); return; }
   var L = d.limits, p = d.pool, x = d.latest || {};
-  if (d.businessName) document.getElementById('brandline').textContent = d.businessName;
+  // Phase 48: the header carries the business's own identity —
+  // brand name over the legal name (mergeData already falls
+  // back), its logo, its accent color.
+  if (d.brandName || d.businessName) document.getElementById('brandline').textContent = d.brandName || d.businessName;
+  applyBrand(d);
   document.getElementById('title').textContent = p.customer;
   document.getElementById('addr').textContent = p.address;
   document.title = p.customer + ' – Pool Dashboard';
