@@ -65,3 +65,4 @@ pilot (turn ON before public launch); no password-reset email flow yet.
 - `app.js` — all logic (auth, route, check-in, customers, team, settings, queue).
 - `config.js` — backend URL + anon key (the only environment-specific file).
 - `sw.js`, `manifest.json` — PWA shell.
+Phase 49 — chemflow-v53 (owner-editable text templates).
