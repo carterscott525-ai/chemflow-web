@@ -97,6 +97,14 @@
   .statusdot.cb-dot{ display:inline-flex; align-items:center; justify-content:center; font-size:8px; font-weight:700; line-height:1; color:#fff; }
   .cf-pin-dot.cb-pin{ display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:700; line-height:1; color:#fff; }
   .cb-dark{ color:#222 !important; }
+  /* Phase 48: owner branding — the Settings preview tile and the
+     identity header on the quote / invoice lists. */
+  .brandprev{ margin:10px 0; }
+  .brandprev img{ max-height:72px; max-width:220px; object-fit:contain; border:1px solid var(--line); border-radius:10px; background:#fff; padding:6px; }
+  input[type=color]{ height:52px; padding:5px; }
+  .brandhead{ text-align:center; }
+  .brandhead img{ max-height:56px; max-width:72%; object-fit:contain; }
+  .brandhead-name{ font-weight:700; font-size:17px; margin-top:4px; }
   .maplegend{ display:flex; gap:12px; flex-wrap:wrap; margin:10px 2px 0; }
   .maplegend span{ display:flex; align-items:center; gap:5px; font-size:13px; color:var(--mut); }
   .maplegend i{ width:12px; height:12px; border-radius:50%; display:inline-block; border:2px solid #fff; box-shadow:0 0 3px rgba(0,0,0,.4); }
@@ -815,6 +823,29 @@
         <button class="primary" id="btn-alert-add">Add alert</button>
         <div class="ok" id="alerts-ok"></div>
         <div class="err" id="alerts-err"></div>
+      </div>
+      <div class="card owner-card" id="branding-card">
+        <h3>Branding</h3>
+        <p class="muted">How your business looks to your customers — your icon and brand name appear on their pool dashboard, in your texts and emails, and on your quotes and invoices.</p>
+        <label>Icon</label>
+        <div class="brandprev hidden" id="brand-preview"><img id="brand-logo-img" alt="Your business icon"></div>
+        <p class="muted" id="brand-nologo">No icon yet — your brand name is shown as text.</p>
+        <input id="brand-logo-file" type="file" accept="image/png,image/jpeg,image/webp">
+        <p class="muted">PNG, JPG or WebP, up to 1 MB. A wide or square icon on a white or transparent background looks best.</p>
+        <div class="rowbtns">
+          <button class="ghost small" id="btn-brand-upload">Upload icon</button>
+          <button class="ghost small" id="btn-brand-remove">Remove icon</button>
+        </div>
+        <label for="brand-name">Brand name</label>
+        <input id="brand-name" type="text" autocomplete="off" placeholder="e.g. Acme Pools">
+        <p class="muted">The name your customers see — on their dashboard and in texts. Leave blank to use your business name.</p>
+        <label for="brand-color">Accent color</label>
+        <input id="brand-color" type="color" value="#0a7ea4">
+        <label for="brand-color-hex">Color code</label>
+        <input id="brand-color-hex" type="text" autocomplete="off" placeholder="#0a7ea4">
+        <button class="primary" id="btn-brand-save">Save branding</button>
+        <div class="ok" id="brand-ok"></div>
+        <div class="err" id="brand-err"></div>
       </div>
       <div class="card">
         <h3>About</h3>
