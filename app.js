@@ -720,7 +720,7 @@ function showTab(name){
     Array.prototype.forEach.call(document.querySelectorAll('.owner-card'), function(el){
       el.classList.toggle('hidden', !isOwner);
     });
-    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); renderBranding(); }
+    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); renderBranding(); renderTextTemplates(); }
     renderDevices();
     renderQuoteReminders();
   }
@@ -7834,6 +7834,158 @@ if($('btn-brand-save')) $('btn-brand-save').addEventListener('click', function()
     business.brand_name = name || null;
     business.brand_color = hex.toLowerCase();
     showOk('brand-ok', 'Branding saved.');
+  });
+});
+
+/* ---------------- Phase 49: owner-editable text templates --------
+   Settings → Text message templates (owner-card): the owner can
+   rewrite the wording of the five customer texts. Overrides live
+   on the business's texting row (tpl_enroute / tpl_checkin /
+   tpl_checkout / tpl_dose / tpl_alert), NULL = the standard
+   wording; the text-sending function reads them at send time
+   and falls back to the standard wording for anything unusable.
+   {business} is the locked element: the card refuses to save a
+   message without it, and the sender falls back if a stored one
+   somehow lacks it. The carrier filing keeps the standard
+   wording as its samples — the registration flow is untouched,
+   and the email wording is out of scope entirely. */
+var SMS_TEMPLATE_MAX = 480;
+var SMS_TEMPLATE_EVENTS = ['enroute', 'checkin', 'checkout', 'dose', 'alert'];
+var SMS_TEMPLATE_LABELS = {
+  enroute: 'On my way heads-up', checkin: 'Arrival', checkout: 'Service complete',
+  dose: 'Chlorine dose', alert: 'Low chlorine alert'
+};
+var SMS_TEMPLATE_DEFAULTS = {
+  enroute: 'Hi {first_name}! {tech_name} from {business} will arrive within 15-20 minutes to service your pool',
+  checkin: '{business}: Hi {first_name}, {tech_name} is here to service your pool.',
+  checkout: '{business}: Hi {first_name}, your pool service is complete. Thank you! {added}',
+  dose: '{business}: Hi {first_name}, your system just added chlorine to your pool ({dose_minutes} min dose).',
+  alert: "{business}: Hi {first_name}, your pool's chlorine is running low. We're already on it — no action needed from you."
+};
+var textTemplates = null;
+// One verdict for a template box: blank → { value: null } (the
+// standard wording), usable → { value }, anything else →
+// { error } phrased to follow "The <label> message …".
+function smsTemplateCheck(text){
+  var t = String(text == null ? '' : text).trim();
+  if(!t) return { value: null };
+  if(t.length > SMS_TEMPLATE_MAX) return { error: 'is over the ' + SMS_TEMPLATE_MAX + '-character limit.' };
+  if(t.indexOf('{business}') < 0) return { error: 'has to include {business}, so customers know who the text is from.' };
+  return { value: t };
+}
+// The sample values the previews are rendered with: a sample
+// customer, the signed-in user's first name as the tech, and
+// the business's own brand name.
+function smsTemplateSamples(){
+  return {
+    first_name: 'Maria',
+    tech_name: (me && me.name ? String(me.name).trim().split(/\s+/)[0] : '') || 'Jake',
+    business: brandNameOf(business),
+    dashboard_link: 'https://maria.genesischemflow.com/?pool=sample',
+    added: 'Added: 16 fl oz Acid · 1 lbs Chlorine',
+    dose_minutes: '2'
+  };
+}
+// Render a custom template with sample (or real) values — the
+// same rules the sender uses: known placeholders substituted,
+// unknown ones stripped, the dashboard link appended when the
+// wording leaves {dashboard_link} out.
+function renderSmsTemplateText(tpl, vals){
+  var hasLink = tpl.indexOf('{dashboard_link}') >= 0;
+  var out = tpl.replace(/\{([^{}]*)\}/g, function(m, key){
+    if(key === 'first_name' || key === 'tech_name' || key === 'business' ||
+       key === 'dashboard_link' || key === 'added' || key === 'dose_minutes'){
+      return String(vals[key] || '');
+    }
+    return '';
+  });
+  if(!hasLink && vals.dashboard_link) out = out.replace(/\s+$/, '') + ' ' + vals.dashboard_link;
+  return out.trim();
+}
+// The standard wording for an event, rendered with the sample
+// values exactly as the sender builds it (link only on the
+// messages that carry one, the dose length only when given).
+function smsDefaultText(event, s){
+  var hi = s.first_name ? 'Hi ' + s.first_name + ', ' : '';
+  if(event === 'enroute') return 'Hi ' + (s.first_name || 'there') + '! ' + s.tech_name + ' from ' + s.business +
+    ' will arrive within 15-20 minutes to service your pool' + (s.dashboard_link ? ' ' + s.dashboard_link : '');
+  if(event === 'checkin') return s.business + ': ' + hi + s.tech_name + ' is here to service your pool.';
+  if(event === 'checkout') return s.business + ': ' + hi + 'your pool service is complete. Thank you!' +
+    (s.added ? ' ' + s.added : '');
+  if(event === 'dose') return s.business + ': ' + hi + 'your system just added chlorine to your pool' +
+    (s.dose_minutes ? ' (' + s.dose_minutes + ' min dose)' : '') + '.' +
+    (s.dashboard_link ? ' ' + s.dashboard_link : '');
+  return s.business + ': ' + hi + "your pool's chlorine is running low. We're already on it — no action needed from you." +
+    (s.dashboard_link ? ' ' + s.dashboard_link : '');
+}
+function renderTextTemplates(){
+  if(!me || me.role !== 'owner') return;
+  if(!$('templates-card')) return;
+  sb.from('business_texting').select('tpl_enroute,tpl_checkin,tpl_checkout,tpl_dose,tpl_alert').eq('business_id', me.business_id).maybeSingle().then(function(r){
+    textTemplates = (r && r.data) || {};
+    SMS_TEMPLATE_EVENTS.forEach(function(ev){
+      var ta = $('tpl-' + ev);
+      if(ta) ta.value = textTemplates['tpl_' + ev] || '';
+      drawTplMeta(ev);
+    });
+  });
+}
+function drawTplMeta(ev){
+  var ta = $('tpl-' + ev);
+  if(!ta) return;
+  var count = $('tpl-count-' + ev);
+  if(count) count.textContent = String(ta.value.length) + ' / ' + SMS_TEMPLATE_MAX;
+  var prev = $('tpl-preview-' + ev);
+  if(prev){
+    var samples = smsTemplateSamples();
+    var custom = ta.value.trim();
+    prev.textContent = custom
+      ? 'Preview: ' + renderSmsTemplateText(custom, samples)
+      : 'Standard wording: ' + smsDefaultText(ev, samples);
+  }
+}
+SMS_TEMPLATE_EVENTS.forEach(function(ev){
+  var ta = $('tpl-' + ev);
+  if(ta) ta.addEventListener('input', function(){ drawTplMeta(ev); });
+  var btn = $('btn-tpl-reset-' + ev);
+  if(btn) btn.addEventListener('click', function(){
+    showErr('tpl-err', ''); showOk('tpl-ok', '');
+    if(!me || me.role !== 'owner'){ showErr('tpl-err', 'Only the business owner can change text wording.'); return; }
+    var row = { business_id: me.business_id };
+    row['tpl_' + ev] = null;
+    sb.from('business_texting').upsert(row, { onConflict: 'business_id' }).then(function(r){
+      if(r && r.error){ showErr('tpl-err', 'Could not reset that message: ' + r.error.message); return; }
+      if(textTemplates) textTemplates['tpl_' + ev] = null;
+      var t2 = $('tpl-' + ev);
+      if(t2) t2.value = '';
+      drawTplMeta(ev);
+      showOk('tpl-ok', 'That message is back to the standard wording.');
+    });
+  });
+});
+if($('btn-tpl-save')) $('btn-tpl-save').addEventListener('click', function(){
+  showErr('tpl-err', ''); showOk('tpl-ok', '');
+  if(!me || me.role !== 'owner'){ showErr('tpl-err', 'Only the business owner can change text wording.'); return; }
+  var row = { business_id: me.business_id, updated_at: new Date().toISOString() };
+  for(var i = 0; i < SMS_TEMPLATE_EVENTS.length; i++){
+    var ev = SMS_TEMPLATE_EVENTS[i];
+    var ta = $('tpl-' + ev);
+    var verdict = smsTemplateCheck(ta ? ta.value : '');
+    if(verdict.error){ showErr('tpl-err', 'The ' + SMS_TEMPLATE_LABELS[ev] + ' message ' + verdict.error); return; }
+    row['tpl_' + ev] = verdict.value;
+  }
+  var btn = $('btn-tpl-save');
+  var restore = guardBtn(btn);
+  sb.from('business_texting').upsert(row, { onConflict: 'business_id' }).then(function(r){
+    if(restore) restore();
+    if(r && r.error){ showErr('tpl-err', 'Could not save text wording: ' + r.error.message); return; }
+    textTemplates = Object.assign({}, textTemplates || {}, row);
+    SMS_TEMPLATE_EVENTS.forEach(function(e2){
+      var t2 = $('tpl-' + e2);
+      if(t2) t2.value = row['tpl_' + e2] || '';
+      drawTplMeta(e2);
+    });
+    showOk('tpl-ok', 'Text wording saved.');
   });
 });
 
