@@ -409,6 +409,7 @@
         <button data-office="reports">Reports</button>
         <button data-office="scorecards">Scorecards</button>
         <button data-office="inventory">Inventory</button>
+        <button data-office="agent" id="office-pill-agent" class="hidden">Agent</button>
       </div>
 
       <div id="office-quotes">
@@ -536,6 +537,11 @@
 
       <div id="office-inventory" class="hidden">
         <div id="inventory-wrap"></div>
+      </div>
+
+      <div id="office-agent" class="hidden">
+        <div id="agent-inbox-wrap"></div>
+        <div id="agent-thread-wrap" class="hidden"></div>
       </div>
     </div>
 
@@ -801,6 +807,35 @@
         <button class="primary" id="btn-tpl-save">Save text wording</button>
         <div class="ok" id="tpl-ok"></div>
         <div class="err" id="tpl-err"></div>
+      </div>
+      <div class="card owner-card" id="agent-card">
+        <h3>AI agent</h3>
+        <p class="muted">Your agent answers new leads and customers' questions for you — in your words, from your facts. Give it a name, a tone, and the facts it may speak from.</p>
+        <label for="agent-name">Agent name</label>
+        <input id="agent-name" type="text" maxlength="60" autocomplete="off" placeholder="e.g. Sam">
+        <p class="muted">The name your agent introduces itself with. Leave blank and it uses your brand name.</p>
+        <label for="agent-tone">Tone</label>
+        <select id="agent-tone">
+          <option value="friendly">Friendly</option>
+          <option value="professional">Professional</option>
+          <option value="casual">Casual</option>
+        </select>
+        <p class="muted" id="agent-tone-desc"></p>
+        <label for="agent-services">Services</label>
+        <textarea id="agent-services" rows="4" maxlength="2000" placeholder="What your business offers — weekly cleaning, repairs, green-to-clean, and so on."></textarea>
+        <label for="agent-area">Service area</label>
+        <textarea id="agent-area" rows="3" maxlength="2000" placeholder="The towns and neighborhoods you serve."></textarea>
+        <label for="agent-pricing">Pricing</label>
+        <textarea id="agent-pricing" rows="4" maxlength="2000" placeholder="What things cost — starting prices, monthly rates, anything you are happy for customers to hear."></textarea>
+        <label for="agent-hours">Hours</label>
+        <textarea id="agent-hours" rows="3" maxlength="2000" placeholder="When you work and how fast you usually reply."></textarea>
+        <p class="muted">Your agent only says what's true — it answers from these facts and never invents prices or services.</p>
+        <label class="checkrow"><input type="checkbox" id="agent-lead-reply"><span>Answer new leads automatically</span></label>
+        <label class="checkrow"><input type="checkbox" id="agent-qa"><span>Answer customer questions automatically</span></label>
+        <p class="muted">Your agent starts working once your texting registration is approved. Until then you can set everything up.</p>
+        <button class="primary" id="btn-agent-save">Save agent setup</button>
+        <div class="ok" id="agent-ok"></div>
+        <div class="err" id="agent-err"></div>
       </div>
       <div class="card owner-card">
         <h3>Service types</h3>
