@@ -217,6 +217,9 @@
           <div><label>ORP min</label><input id="cf-orpmin" type="number"></div>
           <div><label>ORP max</label><input id="cf-orpmax" type="number"></div>
         </div>
+        <label>Chlorine dose length (seconds)</label>
+        <input id="cf-dose-secs" type="number" min="5" max="3600" step="1">
+        <p class="muted">Pre-filled with the current default — 120 seconds (2 minutes). Change it to give this pool its own dose length; leave it at 120, or clear it, to use the default.</p>
         <h3>Notifications</h3>
         <label>Arrival heads-up</label>
         <label class="checkrow"><input type="radio" name="cf-arrival" value="at" checked><span>When the tech arrives</span></label>
@@ -599,6 +602,14 @@
           <button class="ghost small" id="btn-unpair-disp">Unpair</button>
         </div>
         <div class="muted hidden" id="cd-pair-check-status"></div>
+        <label>Chlorine dose length (seconds)</label>
+        <div class="err" id="cd-dose-err"></div>
+        <div class="ok" id="cd-dose-ok"></div>
+        <div class="stepitem">
+          <input id="cd-dose-secs" type="number" min="5" max="3600" step="1">
+          <button class="ghost small" id="btn-cd-dose-secs">Save</button>
+        </div>
+        <p class="muted">How long the dispenser runs when this pool is dosed. Pre-filled with the current default — 120 seconds (2 minutes). Change it for this pool only; clear it and save to use the default.</p>
       </div>
       <div class="card">
         <h3>Bodies of water</h3>

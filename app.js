@@ -3193,6 +3193,7 @@ function fillCustomerForm(c){
   $('cf-tech').value = c.technician_id || '';
   $('cf-phmin').value = c.ph_min; $('cf-phmax').value = c.ph_max;
   $('cf-orpmin').value = c.orp_min; $('cf-orpmax').value = c.orp_max;
+  $('cf-dose-secs').value = doseSecondsFieldValue(c);
   setArrivalMode(c.notify_arrival_mode);
   setArrivalChannel(c.notify_arrival_channel);
   ensureArrivalHint();
@@ -3215,6 +3216,9 @@ function resetCustomerForm(){
   $('cf-phmax').value = d.ph_max != null ? d.ph_max : 7.8;
   $('cf-orpmin').value = d.orp_min != null ? d.orp_min : 800;
   $('cf-orpmax').value = d.orp_max != null ? d.orp_max : 850;
+  // Phase 52: a fresh form starts on the current dose default,
+  // pre-filled and editable — never the previous customer's.
+  $('cf-dose-secs').value = DOSE_SECONDS_DEFAULT;
   setArrivalMode('at');
   setArrivalChannel('text_email');
   ensureArrivalHint();
@@ -3246,6 +3250,12 @@ $('btn-cust-save').addEventListener('click', function(){
     notify_alert_email: $('cf-notify-alerts').checked
   };
   if(!row.name){ showErr('cust-err','Name is required.'); return; }
+  // Phase 52: dose length — blank or the untouched default
+  // stores NULL (backend default rules); anything else must be
+  // a whole number of seconds in [5, 3600].
+  var doseParsed = doseSecondsFromField($('cf-dose-secs').value);
+  if(doseParsed.error){ showErr('cust-err', doseParsed.error); return; }
+  row.dose_seconds = doseParsed.value;
   var restoreCust = guardBtn(custSaveBtn);
   if(!restoreCust) return;
   var finishSave = function(r){
@@ -5615,6 +5625,10 @@ function renderDetailDevices(c){
   $('cd-devices-card').classList.toggle('hidden', !isOwner);
   if(!isOwner || !c) return;
   showErr('cd-pair-err',''); showOk('cd-pair-ok','');
+  // Phase 52: the dose-length field shows this customer's own
+  // setting (or the pre-filled default) whenever the card draws.
+  showErr('cd-dose-err',''); showOk('cd-dose-ok','');
+  $('cd-dose-secs').value = doseSecondsFieldValue(c);
   sb.from('devices').select('*').eq('customer_id', c.id).then(function(r){
     detailDevices = { probe: null, dispenser: null };
     (r.data || []).forEach(function(d){ detailDevices[d.device_type] = d; });
@@ -5767,6 +5781,34 @@ $('btn-pair-probe').addEventListener('click', function(){ pairDevice('probe'); }
 $('btn-pair-disp').addEventListener('click', function(){ pairDevice('dispenser'); });
 $('btn-unpair-probe').addEventListener('click', function(){ unpairDevice('probe'); });
 $('btn-unpair-disp').addEventListener('click', function(){ unpairDevice('dispenser'); });
+// Phase 52: the detail page's own dose-length save — the third
+// editable home of customers.dose_seconds, next to the pairing
+// controls it belongs with. Writes the same column the create /
+// edit forms write, then pushes the new value to the device
+// backend through the pairing write-through (notifyPairing
+// carries doseSecs when set), so the pool's backend row and
+// the app never disagree for long.
+$('btn-cd-dose-secs').addEventListener('click', function(){
+  var c = detailCustomer;
+  if(!c) return;
+  showErr('cd-dose-err',''); showOk('cd-dose-ok','');
+  var parsed = doseSecondsFromField($('cd-dose-secs').value);
+  if(parsed.error){ showErr('cd-dose-err', parsed.error); return; }
+  var restore = guardBtn($('btn-cd-dose-secs'));
+  if(!restore) return;
+  sb.from('customers').update({ dose_seconds: parsed.value }).eq('id', c.id).then(function(r){
+    restore();
+    if(r.error){ showErr('cd-dose-err', r.error.message); return; }
+    c.dose_seconds = parsed.value;
+    var cached = customersCache.filter(function(x){ return x.id === c.id; })[0];
+    if(cached && cached !== c) cached.dose_seconds = parsed.value;
+    $('cd-dose-secs').value = doseSecondsFieldValue(c);
+    showOk('cd-dose-ok', parsed.value == null
+      ? 'Dose length saved — this pool uses the default (2 minutes).'
+      : 'Dose length saved — ' + parsed.value + ' seconds for this pool.');
+    notifyPairing(c);
+  });
+});
 function notifyPairing(c){
   // Write-through to the business's device backend so its sync, dosing
   // guards and alerts pick the pool up (Phase 3 Apps Script addition:
@@ -5777,11 +5819,21 @@ function notifyPairing(c){
   sb.from('devices').select('device_id, device_type').eq('customer_id', c.id).then(function(r){
     var probe = '', disp = '';
     (r.data || []).forEach(function(d){ if(d.device_type === 'probe') probe = d.device_id; else disp = d.device_id; });
+    // Phase 52: the customer's own dose length rides along when
+    // set, so the backend stores it on the pool's row (its Dose
+    // Minutes source). Unset = the param is absent entirely and
+    // the backend keeps its default — never send a placeholder.
+    var doseSecs = null;
+    if(c.dose_seconds != null){
+      var dsn = Number(c.dose_seconds);
+      if(isFinite(dsn) && dsn > 0) doseSecs = Math.floor(dsn);
+    }
     var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
       'action=pairingSync&slug=' + encodeURIComponent(c.slug) +
       '&token=' + encodeURIComponent(c.dashboard_token || '') +
       '&probe=' + encodeURIComponent(probe) + '&dispenser=' + encodeURIComponent(disp) +
-      '&name=' + encodeURIComponent(c.name || '') + '&address=' + encodeURIComponent(c.address || '');
+      '&name=' + encodeURIComponent(c.name || '') + '&address=' + encodeURIComponent(c.address || '') +
+      (doseSecs ? '&doseSecs=' + doseSecs : '');
     fetch(url, { credentials: 'omit', redirect: 'follow' }).catch(function(){});
   });
 }
@@ -6024,6 +6076,42 @@ function startPairAutoCheck(c){
 // the one shared doseCustomer() helper.
 var detailDoseFor = null; // customer id the detail dose button is armed for
 var doseArmTimer = null;
+
+/* ---------------- Phase 52: per-customer dose length --------------- */
+// customers.dose_seconds (phase52.sql): the owner's dose length
+// for THIS pool, in seconds. NULL = no override — the device
+// backend's default applies (2 minutes, DOSE_SECONDS_DEFAULT).
+// The field lives in three editable places, all writing the
+// same column: the customer create form, the customer edit
+// form, and the detail page's Devices card. Every form PRE-
+// FILLS the current default (120) rather than showing a blank,
+// per Carter: "use default but also the option to edit".
+var DOSE_SECONDS_DEFAULT = 120;
+// Pure (exercised in Node): the save value for a dose-length
+// field's raw text. Blank → null (follow the backend default).
+// The default itself → null too: 120 stored would pin today's
+// default onto the customer, while NULL already means exactly
+// 120 — so an untouched pre-filled field leaves the customer
+// following the default, and clearing the field stores null
+// the same way. Any other whole number in [5, 3600] is stored
+// as-is. Anything else is an error the form shows verbatim.
+function doseSecondsFromField(raw){
+  var s = raw == null ? '' : String(raw).trim();
+  if(s === '') return { value: null };
+  var n = Number(s);
+  if(!isFinite(n) || Math.floor(n) !== n) return { error: 'Dose length must be a whole number of seconds.' };
+  if(n < 5 || n > 3600) return { error: 'Dose length must be between 5 and 3600 seconds.' };
+  if(n === DOSE_SECONDS_DEFAULT) return { value: null };
+  return { value: n };
+}
+// Pure (exercised in Node): what a dose-length field SHOWS for
+// a customer — their stored seconds when set (and sane), else
+// the current default, pre-filled and editable.
+function doseSecondsFieldValue(c){
+  var v = c ? c.dose_seconds : null;
+  if(typeof v === 'string') v = parseInt(v, 10);
+  return (typeof v === 'number' && isFinite(v) && v >= 5 && v <= 3600) ? Math.floor(v) : DOSE_SECONDS_DEFAULT;
+}
 
 /* ---------------- Phase 34: dose seconds + countdown + cancel ----- */
 // The endpoint now also reports doseSeconds — the pool's standard
@@ -6583,6 +6671,18 @@ function serviceOccurrences(c, from, to){
   while(o && o <= end){ out.push(o); o = addDaysTo(o, n); }
   return out;
 }
+// Phase 52: the local calendar date the customer was created.
+// A customer cannot be due before it existed, so occurrences
+// before this date never count (serviceDueInfo's floor, and the
+// unplanned path in serviceItemFor). Null when created_at is
+// missing or unparseable — those customers behave exactly as
+// they did before Phase 52. Pure (exercised in Node).
+function customerCreatedDate(c){
+  if(!c || !c.created_at) return null;
+  var t = Date.parse(c.created_at);
+  if(isNaN(t)) return null;
+  return dayStartOf(new Date(t));
+}
 // The generalized due picture for one customer at `now`:
 //   state: 'unscheduled' (no usable service_day), 'before'
 //     (today < service_start), 'ended' (today > service_end),
@@ -6598,6 +6698,14 @@ function serviceDueInfo(c, now){
   if(idx < 0) return { inWindow: false, nextDue: null, currentDue: null, state: 'unscheduled' };
   var startD = c.service_start ? parseDateOnly(c.service_start) : null;
   var endD = c.service_end ? parseDateOnly(c.service_end) : null;
+  // Phase 52: existence floor — the effective start is the
+  // later of service_start and the customer's creation date,
+  // so no occurrence from before the customer existed can
+  // become its currentDue (a customer created today with a
+  // service day earlier this week is NOT overdue).
+  var createdD = customerCreatedDate(c);
+  var floorD = startD;
+  if(createdD && (!floorD || createdD > floorD)) floorD = createdD;
   var state = 'active';
   if(startD && today < startD) state = 'before';
   else if(endD && today > endD) state = 'ended';
@@ -6610,13 +6718,13 @@ function serviceDueInfo(c, now){
   for(var i = 0; i < occ.length; i++){
     var o = occ[i];
     if(o > today) break;
-    if(startD && o < startD) continue;
+    if(floorD && o < floorD) continue;
     if(endD && o > endD) continue;
     currentDue = o;
   }
   var nextDue = null;
   var cand = firstOccurrenceOnOrAfter(c, state === 'before' && startD ? startD : today);
-  if(cand && (!startD || cand >= startD) && (!endD || cand <= endD)) nextDue = cand;
+  if(cand && (!floorD || cand >= floorD) && (!endD || cand <= endD)) nextDue = cand;
   return { inWindow: state === 'active', nextDue: nextDue, currentDue: currentDue, state: state };
 }
 // True when today is one of the customer's service occurrences
@@ -6647,6 +6755,13 @@ function serviceItemFor(c, completedKeys, now){
   } else {
     due = new Date(start);
     due.setDate(due.getDate() - ((due.getDay() - idx + 7) % 7));
+    // Phase 52: that most-recent occurrence can predate the
+    // customer itself (created this week, service day earlier
+    // in the week). Occurrences are weekly here, so when it
+    // does, no countable occurrence has happened yet — the
+    // customer is not due, let alone overdue.
+    var createdFloor = customerCreatedDate(c);
+    if(createdFloor && due < createdFloor) return null;
   }
   var dueKey = dateKeyOf(due);
   var end = new Date(due); end.setDate(end.getDate() + 6);
