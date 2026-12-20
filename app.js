@@ -6030,10 +6030,12 @@ var doseArmTimer = null;
 // dose length in seconds — on BOTH the live-data response and the
 // dose-start response (server patch: phase34-apps-script-patch.md).
 // The detail dose button shows that number before the dose starts
-// (idle suffix + armed label), counts it down live once a dose
-// started from THIS page is running, and offers a one-tap Cancel
-// dose while it runs (the new dose=cancel endpoint action). All of
-// it is best-effort: when doseSeconds never arrives, the button
+// (idle suffix + armed label) and counts it down live once a dose
+// started from THIS page is running. Phase 51: while the dose
+// runs, the SAME button is the stop control — its label becomes
+// "Stop dose" and a tap cancels via the dose=cancel endpoint
+// action (there is no separate Cancel button). All of it is
+// best-effort: when doseSeconds never arrives, the button
 // behaves exactly as it did before Phase 34 — no number, no
 // countdown, no cancel. Cancellation is scoped to a dose started
 // from this page session; the Office bulk-dose panel is untouched.
@@ -6073,8 +6075,11 @@ function drawDoseCountdown(){
   $('cd-live-status').textContent = 'Dosing\u2026 ' + doseSecsText(doseSecondsLeft());
 }
 // Ends the countdown UI state: clears the timer, forgets the run,
-// hides Cancel dose, and invalidates any in-flight cancel call.
-// Deliberately does NOT touch the dose button or the status line —
+// and invalidates any in-flight cancel call. Phase 51: the stop
+// control is the dose button itself, so an ENABLED dose button
+// gets its idle label back here. A DISABLED one (a cancel call is
+// in flight on it) is left alone — that caller re-enables it and
+// writes the outcome. The status line is never touched here:
 // each caller writes the outcome that ended the run.
 function stopDoseCountdown(){
   if(doseRunTimer){ clearInterval(doseRunTimer); doseRunTimer = null; }
@@ -6082,27 +6087,26 @@ function stopDoseCountdown(){
   doseRunTotal = 0;
   doseRunEndsAt = 0;
   doseCancelFlight++;
-  var cancelBtn = $('btn-cd-dose-cancel');
-  if(cancelBtn) cancelBtn.classList.add('hidden');
+  var btn = $('btn-cd-dose');
+  if(btn && !btn.disabled) btn.textContent = doseIdleLabel();
 }
 function startDoseCountdown(c, total){
   stopDoseCountdown();
   doseRunFor = c;
   doseRunTotal = total;
   doseRunEndsAt = Date.now() + total * 1000;
+  // Phase 51: the dose button stays live during the run as the
+  // stop control — enabled, unarmed, labelled "Stop dose" — while
+  // the status line carries the live countdown.
   var btn = $('btn-cd-dose');
-  btn.disabled = true;
-  var cancelBtn = $('btn-cd-dose-cancel');
-  cancelBtn.disabled = false;
-  cancelBtn.classList.remove('hidden');
+  btn.disabled = false;
+  btn.dataset.armed = '';
+  btn.textContent = 'Stop dose';
   drawDoseCountdown();
   doseRunTimer = setInterval(function(){
     if(detailCustomer !== c || doseRunFor !== c){ stopDoseCountdown(); return; }
     if(doseSecondsLeft() <= 0){
-      stopDoseCountdown();
-      var b = $('btn-cd-dose');
-      b.disabled = false;
-      b.textContent = doseIdleLabel();
+      stopDoseCountdown(); // restores the idle label (button is enabled)
       $('cd-live-status').textContent = 'Dose finished.';
       return;
     }
@@ -6155,7 +6159,9 @@ function disarmDoseBtn(){
 function doseBtnTapped(){
   var c = detailCustomer;
   if(!c || detailDoseFor !== c.id) return;
-  if(doseRunFor) return; // a dose started from this page is still counting down
+  // Phase 51: while a dose started from this page is running, the
+  // button IS the stop control — route the tap to the cancel.
+  if(doseRunFor){ doseCancelTapped(); return; }
   var btn = $('btn-cd-dose');
   if(btn.dataset.armed !== '1'){
     // First tap only arms the button — dosing is physical. Phase
@@ -6194,26 +6200,26 @@ function doseBtnTapped(){
   });
 }
 $('btn-cd-dose').addEventListener('click', doseBtnTapped);
-// Phase 34: cancelling is the safe direction, so Cancel dose is a
-// single immediate tap (no arm step) — it stops the dispenser via
-// the endpoint's dose=cancel action. Scoped to a dose started from
-// this page session (the countdown is what makes it visible).
+// Phase 34/51: cancelling is the safe direction, so stopping is a
+// single immediate tap (no arm step) — doseBtnTapped routes here
+// while a dose started from this page is running and the button
+// reads "Stop dose". It stops the dispenser via the endpoint's
+// dose=cancel action. Scoped to a dose started from this page
+// session (the countdown is what makes it available).
 function doseCancelTapped(){
   var c = detailCustomer;
   if(!c || !doseRunFor || doseRunFor !== c) return;
   var flight = ++doseCancelFlight;
   var btn = $('btn-cd-dose');
-  var cancelBtn = $('btn-cd-dose-cancel');
   btn.disabled = true;
-  cancelBtn.disabled = true;
   $('cd-live-status').textContent = 'Cancelling dose\u2026';
   cancelDoseCustomer(c, function(res){
     if(flight !== doseCancelFlight) return;
     if(detailCustomer !== c || doseRunFor !== c) return; // page moved on; the countdown guard cleans up
     if(res.cancelled){
       var ran = (res.ranSeconds != null) ? res.ranSeconds : (doseRunTotal - doseSecondsLeft());
-      stopDoseCountdown();
       btn.disabled = false;
+      stopDoseCountdown();
       btn.textContent = doseIdleLabel();
       $('cd-live-status').textContent = 'Dose cancelled after ' + doseSecsText(ran) + '.';
       return;
@@ -6221,19 +6227,19 @@ function doseCancelTapped(){
     if(res.reason === 'not_running'){
       // The server says nothing is running — believe it and reset
       // rather than keep counting down a dose that is not on.
-      stopDoseCountdown();
       btn.disabled = false;
+      stopDoseCountdown();
       btn.textContent = doseIdleLabel();
       $('cd-live-status').textContent = doseReasonText('not_running');
       return;
     }
     // Any other failure: the dose may still be running, so the
-    // countdown keeps going and Cancel dose stays available.
-    cancelBtn.disabled = false;
+    // countdown keeps going and the button becomes the stop
+    // control again.
+    btn.disabled = false;
     $('cd-live-status').textContent = doseReasonText(res.reason);
   });
 }
-$('btn-cd-dose-cancel').addEventListener('click', doseCancelTapped);
 
 /* ----- multi-select dosing panel (Office view, Phase 14) ----- */
 // Lists every customer with a dispenser paired that this viewer

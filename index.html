@@ -47,8 +47,6 @@
   button.dosebtn{ background:var(--teal); color:#fff; border:none; border-radius:12px; padding:14px 12px; font-size:16px; font-weight:700; min-height:48px; }
   button.dosebtn:active{ background:var(--teal-d); }
   button.dosebtn:disabled{ opacity:.55; }
-  button.cancelbtn{ background:#fff; border:1px solid var(--red); color:var(--red); border-radius:12px; padding:14px 12px; font-size:16px; font-weight:700; min-height:48px; }
-  button.cancelbtn:disabled{ opacity:.55; }
   nav.tabs{ position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid var(--line); display:flex; z-index:20; padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); }
   nav.tabs button{ flex:1; background:none; border:none; padding:12px 4px 14px; font-size:13px; color:var(--mut); font-weight:600; }
   nav.tabs button.active{ color:var(--teal); }
@@ -575,7 +573,6 @@
           </div>
           <div class="rowbtns hidden" id="cd-dose-row">
             <button class="dosebtn" id="btn-cd-dose">Dose chlorine now</button>
-            <button class="cancelbtn hidden" id="btn-cd-dose-cancel">Cancel dose</button>
           </div>
           <div class="muted" id="cd-live-status"></div>
         </div>
