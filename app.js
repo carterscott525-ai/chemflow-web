@@ -720,7 +720,7 @@ function showTab(name){
     Array.prototype.forEach.call(document.querySelectorAll('.owner-card'), function(el){
       el.classList.toggle('hidden', !isOwner);
     });
-    if(isOwner){ renderSteps(); renderDefaults(); renderDoseDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); renderBranding(); renderTextTemplates(); renderAgentSettings(); }
+    if(isOwner){ renderSteps(); renderDefaults(); renderTextingSettings(); renderTypes(); renderCoverageSettings(); renderAlertRules(); renderBranding(); renderTextTemplates(); renderAgentSettings(); }
     renderDevices();
     renderQuoteReminders();
   }
@@ -2056,6 +2056,32 @@ function doseBusinessDefaults(){
     acid: DOSE_ACID_PRODUCTS[d.acid] ? d.acid : 'muriatic'
   };
 }
+/* Phase 53: the calculator remembers the products it was last run
+   with. The Settings "Dosing defaults" card is gone — settings.
+   dosing is now pure calculator memory: seeded from whatever the
+   business already had saved, and rewritten (via the
+   set_dosing_products RPC, because businesses UPDATE is
+   owner-only under RLS while techs are the calculator's main
+   users) whenever a calculation runs or is applied with
+   different products picked. Fire-and-forget by design: memory
+   is a convenience, so a failed write changes nothing on screen
+   and never blocks or delays the dose math. */
+function rememberDoseProducts(){
+  var chEl = $('ci-calc-chlorine'), acEl = $('ci-calc-acid');
+  if(!chEl || !acEl || !sb) return;
+  var ch = chEl.value, ac = acEl.value;
+  var cur = doseBusinessDefaults();
+  if(ch === cur.chlorine && ac === cur.acid) return;
+  try {
+    Promise.resolve(sb.rpc('set_dosing_products', { p_chlorine: ch, p_acid: ac })).then(function(r){
+      if(r && !r.error){
+        business = business || {};
+        business.settings = business.settings || {};
+        business.settings.dosing = { chlorine: ch, acid: ac };
+      }
+    }).catch(function(){});
+  } catch(e){ /* swallowed: remembering products must never break dosing */ }
+}
 function calcBody(){
   for(var i = 0; i < doseCalc.bodies.length; i++) if(doseCalc.bodies[i].id === doseCalc.bodyId) return doseCalc.bodies[i];
   return null;
@@ -2166,6 +2192,7 @@ function doseResultsHtml(res){
 }
 function runDoseCalc(){
   var body = calcBody(); if(!body) return;
+  rememberDoseProducts();
   var targets = { fc: num('ci-t-fc'), ph: num('ci-t-ph'), ta: num('ci-t-ta'), ch: num('ci-t-ch'), cya: num('ci-t-cya'), salt: num('ci-t-salt') };
   var res = computeDoses({ volume: body.volume_gallons, sanitizer: body.sanitizer_type,
     readings: currentCalcReadings(), targets: targets,
@@ -2183,6 +2210,7 @@ function runDoseCalc(){
 // flush. The calculator never saves anything by itself.
 function applyDoseCalc(){
   var res = doseCalc.result; if(!res || !ci) return;
+  rememberDoseProducts();
   var applied = [], staged = [];
   var setField = function(prefix, d){
     $(prefix + '-amt').value = doseFmt(d.amount);
@@ -8379,7 +8407,7 @@ function renderDefaults(){
   // themselves are disabled for anyone who is not the owner.
   ['sd-phmin','sd-phmax','sd-orpmin','sd-orpmax'].forEach(function(id){ $(id).disabled = me.role !== 'owner'; });
 }
-var SETTINGS_ERR_FOR_OK = { 'sd-ok': 'sd-err', 'types-ok': 'types-err', 'cov-ok': 'cov-view-err', 'dose-ok': 'dose-err' };
+var SETTINGS_ERR_FOR_OK = { 'sd-ok': 'sd-err', 'types-ok': 'types-err', 'cov-ok': 'cov-view-err' };
 function saveSettings(patch, okId){
   var settings = Object.assign({}, (business && business.settings) || {}, patch);
   return sb.from('businesses').update({ settings: settings }).eq('id', me.business_id).then(function(r){
@@ -8394,25 +8422,6 @@ $('btn-defaults-save').addEventListener('click', function(){
     orp_min: numOr('sd-orpmin', 800), orp_max: numOr('sd-orpmax', 850)
   } }, 'sd-ok');
 });
-/* Phase 29: dosing calculator defaults (owner-set default products;
-   techs can still pick a different product on the dose screen). */
-function renderDoseDefaults(){
-  var d = doseBusinessDefaults();
-  var ch = $('sd-dose-chlorine'), ac = $('sd-dose-acid');
-  if(ch) ch.value = d.chlorine;
-  if(ac) ac.value = d.acid;
-  var btn = $('btn-dose-save');
-  if(btn) btn.classList.toggle('hidden', me.role !== 'owner');
-  if(ch) ch.disabled = me.role !== 'owner';
-  if(ac) ac.disabled = me.role !== 'owner';
-}
-$('btn-dose-save').addEventListener('click', function(){
-  saveSettings({ dosing: {
-    chlorine: $('sd-dose-chlorine').value,
-    acid: $('sd-dose-acid').value
-  } }, 'dose-ok');
-});
-
 /* ---------------- Phase 31: customer texting (owner-only) -------
    Settings → Texting. The owner enters the business's legal
    details once; the register-texting Edge Function files the
