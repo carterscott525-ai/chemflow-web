@@ -672,6 +672,7 @@ function enterApp(){
       loadCoverage();
       loadMyInvites();
       showTab('route');
+      handleCoverageDeepLink(); // Phase 54: a ?cov= link lands on its coverage item
       renderTeam();
       renderSteps();
       updateQueueBar();
@@ -1169,6 +1170,16 @@ function drawRoute(payload, note){
     .map(function(r){ return r.c.id; });
   routeViewCtx = { membershipId: viewedTech, weekday: routeWeekday, workingIds: workIdsOnScreen, manualActive: !!manualRes };
   lastRoutePayload = payload;
+  // Phase 54: the next-stop popup reads the route EXACTLY as
+  // displayed — this snapshot is the displayed order (manual
+  // order / optimizer / tiers already applied), with each stop's
+  // serviced/open state at render time. The checkout hook runs
+  // before any re-render, so the snapshot it sees is the route
+  // as it stood when the tech finished the pool.
+  lastRouteRows = visibleRouteRows.map(function(r){
+    return { customer: r.c, done: !!r.done, open: !!r.openInfo };
+  });
+  lastRouteViewTechId = viewedTech;
   visibleRouteRows.forEach(function(row){
     var c = row.c;
     var openInfo = row.openInfo;
@@ -1526,7 +1537,7 @@ function tapOnMyWay(customer){
 function doCheckoutFor(customer, openInfo){
   var finished = new Date();
   var started = new Date(openInfo.startedAt);
-  return getPos().then(function(pos){
+  var checkoutDone = getPos().then(function(pos){
     var patch = {
       finished_at: finished.toISOString(),
       duration_sec: Math.max(0, Math.round((finished - started) / 1000)),
@@ -1547,7 +1558,147 @@ function doCheckoutFor(customer, openInfo){
       doneLocal();
     }).catch(queued);
   });
+  // Phase 54: BOTH checkout paths (check-in screen button and
+  // route-row Check Out) and BOTH outcomes (saved online, queued
+  // offline) resolve through this one promise, so the next-stop
+  // popup hooks here — once, after the checkout itself has
+  // landed, never blocking or changing it. A rejected checkout
+  // (nothing saved, nothing queued) shows no popup.
+  return checkoutDone.then(function(){ onCheckoutCompleted(customer); });
 }
+/* ---------------- Phase 54: the next-stop popup ----------------
+   Carter (2026-12-21, CORE feature): the moment a tech finishes
+   a pool, the NEXT pool on today's route pops up on its own —
+   "On my way" (the existing heads-up + the map) or "Request
+   coverage" (the existing Phase 7 request flow) — plus a plain
+   close for when the tech is not heading there next. Nothing
+   here forks an existing path: On my way calls tapOnMyWay (the
+   route card's own handler), coverage calls createCoverageRequest
+   (the coverage form's own creation path), and dismissing
+   changes nothing at all. */
+var nextStopCustomer = null;
+// Pure (exercised in Node): the next stop after the just-
+// completed one, in the route's DISPLAYED order (drawRoute's
+// snapshot — manual order / optimizer / coverage moves already
+// applied), skipping stops already serviced today and any stop
+// with a visit still open. The completed stop itself counts as
+// serviced. Null when the completed stop is not on the list or
+// nothing unserviced follows it — no popup either way.
+function nextStopAfter(rows, completedId){
+  if(!rows || !completedId) return null;
+  var idx = -1;
+  for(var i = 0; i < rows.length; i++){
+    if(rows[i] && rows[i].customer && rows[i].customer.id === completedId){ idx = i; break; }
+  }
+  if(idx < 0) return null;
+  for(var j = idx + 1; j < rows.length; j++){
+    var r = rows[j];
+    if(!r || !r.customer || r.customer.id === completedId) continue;
+    if(!r.done && !r.open) return r.customer;
+  }
+  return null;
+}
+function onCheckoutCompleted(customer){
+  // The popup must never break or block a checkout: any failure
+  // here is swallowed, and a queued-offline checkout simply
+  // shows the popup only when a next stop is already known.
+  try { maybeShowNextStopPopup(customer); } catch(e){ /* ignore */ }
+}
+function maybeShowNextStopPopup(customer){
+  if(!me || !customer) return;
+  // The tech's OWN next stop only: the route on screen must be
+  // the signed-in user's own route (an owner browsing someone
+  // else's route gets no popup for it).
+  if(!lastRouteRows || lastRouteViewTechId !== me.id) return;
+  if(nextStopCustomer) return; // one popup at a time
+  var next = nextStopAfter(lastRouteRows, customer.id);
+  if(!next) return;
+  showNextStopPopup(next);
+}
+function showNextStopPopup(customer){
+  nextStopCustomer = customer;
+  $('ns-name').textContent = customer.name || 'Next stop';
+  $('ns-address').textContent = customer.address || '';
+  // "On my way" mirrors the route card exactly: offered only
+  // when this customer's arrival mode is 'before' (the senders
+  // re-check it server-side), and shown as already-sent when
+  // today's heads-up is out.
+  var enr = $('btn-ns-enroute');
+  if(customer.notify_arrival_mode === 'before'){
+    enr.classList.remove('hidden');
+    if(enrouteSent(customer.id)){ enr.disabled = true; enr.textContent = 'Heads-up sent'; }
+    else { enr.disabled = false; enr.textContent = 'On my way'; }
+  } else {
+    enr.classList.add('hidden');
+  }
+  // Coverage mirrors the route card's rule too: the assigned
+  // tech's ask, and never for a stop they are already covering.
+  var cov = $('btn-ns-coverage');
+  cov.disabled = false; cov.textContent = 'Request coverage';
+  cov.classList.toggle('hidden', !(customer.technician_id === me.id && !customer._coveringFor));
+  showErr('ns-note', '');
+  $('nextstop-overlay').classList.remove('hidden');
+}
+function closeNextStopPopup(){
+  nextStopCustomer = null;
+  var ov = $('nextstop-overlay');
+  if(ov) ov.classList.add('hidden');
+}
+// After "On my way": land on the Routes map centered on the
+// pool when its pin is placed; otherwise fall back to the same
+// Google Maps directions link every route card's Navigate
+// button uses. The decision is made synchronously from the
+// current map state so the fallback opens inside the tap.
+function focusNextStopOnMap(customer){
+  var entry = null;
+  (mapState.entries || []).forEach(function(e){
+    if(!entry && e.customer && e.customer.id === customer.id && e.marker) entry = e;
+  });
+  showTab('route');
+  if(entry && mapState.map){
+    var latlng = entry.marker.getLatLng();
+    setTimeout(function(){
+      if(mapState.map) mapState.map.setView(latlng, 15);
+      var el = $('map-el');
+      if(el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 350);
+    return 'map';
+  }
+  window.open('https://www.google.com/maps/dir/?api=1&destination=' +
+    encodeURIComponent(customer.address || customer.name), '_blank');
+  return 'directions';
+}
+$('btn-ns-close').addEventListener('click', function(){ closeNextStopPopup(); });
+$('nextstop-overlay').addEventListener('click', function(ev){
+  if(ev.target === this) closeNextStopPopup();
+});
+$('btn-ns-enroute').addEventListener('click', function(){
+  var cust = nextStopCustomer;
+  if(!cust) return;
+  closeNextStopPopup();
+  tapOnMyWay(cust); // identical to the route card's On my way button
+  focusNextStopOnMap(cust);
+});
+$('btn-ns-coverage').addEventListener('click', function(){
+  var cust = nextStopCustomer;
+  if(!cust) return;
+  var btn = $('btn-ns-coverage');
+  btn.disabled = true; btn.textContent = 'Finding closest techs…';
+  showErr('ns-note', '');
+  // Today's stop, so the request is for TODAY, with the form's
+  // optional fields at their defaults (no reason) — through the
+  // same creation path the coverage form submits.
+  createCoverageRequest(cust, dateKey(), null).then(function(req){
+    if(req){ closeNextStopPopup(); renderRoute(); }
+    else {
+      btn.disabled = false; btn.textContent = 'Request coverage';
+      showErr('ns-note', 'No one else is on your team to ask yet.');
+    }
+  }).catch(function(){
+    btn.disabled = false; btn.textContent = 'Request coverage';
+    showErr('ns-note', 'Could not send the request. Check your connection and try again.');
+  });
+});
 function refreshCiChrome(){
   var open = !!(ci && ci.visitId);
   $('btn-checkin').classList.toggle('hidden', open);
@@ -2875,6 +3026,8 @@ function optimizeTodaysStops(rows){
 var routeOrderState = { membershipId: null, weekday: null, ids: null };
 var routeViewCtx = null;    // what drawRoute last put on screen
 var lastRoutePayload = null;
+var lastRouteRows = null;       // Phase 54: drawRoute's displayed rows (see drawRoute)
+var lastRouteViewTechId = null; // Phase 54: whose route lastRouteRows shows
 // Where the manual ids for this render come from: the payload
 // (loaded fresh in finishRenderRoute, or restored from the
 // route cache — both carry manualOrderIds), falling back to the
@@ -7138,9 +7291,51 @@ function coverageFeedItem(ci){
   }
   return {
     id: ci.id, customerId: ci.customerId, customer: cust, kind: 'coverage',
-    covState: ci.state, gotoCoverage: true, time: ci.time,
+    requestId: ci.requestId, covState: ci.state, gotoCoverage: true, time: ci.time,
     line1: line1, line2: line2, chip: 'Coverage', chipWarn: chipWarn
   };
+}
+/* ---------------- Phase 54: coverage deep links ----------------
+   Coverage emails and texts link HERE — into the app, never to
+   a standalone accept/decline page:
+   https://app.genesischemflow.com/?cov=<request id>
+   On load (after sign-in, via enterApp) the app opens the
+   Notifications tab and highlights that request's coverage
+   item; tapping it lands on the Coverage tab, where Accept /
+   Decline live, exactly as for any in-app arrival. When the
+   request has no feed item for this user (already decided, or
+   another business's), the Coverage tab opens directly. The
+   parameter is consumed once and stripped from the URL. */
+var APP_BASE_URL = 'https://app.genesischemflow.com';
+function coverageDeepLinkFor(requestId){
+  return APP_BASE_URL + '/?cov=' + encodeURIComponent(requestId || '');
+}
+function handleCoverageDeepLink(){
+  var reqId = null;
+  try { reqId = new URLSearchParams(window.location.search).get('cov'); } catch(e){ /* ignore */ }
+  if(!reqId) return;
+  try {
+    var url = new URL(window.location.href);
+    url.searchParams.delete('cov');
+    window.history.replaceState(null, '', url.toString());
+  } catch(e){ /* ignore */ }
+  openCoverageRequest(reqId);
+}
+function openCoverageRequest(requestId){
+  showTab('notifications');
+  refreshNotifications().then(function(){
+    drawNotifFeed();
+    var idx = -1;
+    notifFeed.forEach(function(it, i){
+      if(it.kind === 'coverage' && it.requestId === requestId) idx = i;
+    });
+    if(idx < 0){ showTab('coverage'); return; }
+    var row = document.querySelector('[data-notif="' + idx + '"]');
+    if(row){
+      row.classList.add('cov-focus');
+      if(row.scrollIntoView) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  });
 }
 
 /* ---------------- Phase 27: jobs in the tech's Notifications ----
@@ -7994,9 +8189,11 @@ if($('btn-brand-save')) $('btn-brand-save').addEventListener('click', function()
 
 /* ---------------- Phase 49: owner-editable text templates --------
    Settings → Text message templates (owner-card): the owner can
-   rewrite the wording of the five customer texts. Overrides live
+   rewrite the wording of the customer texts (five in Phase 49;
+   Phase 54 adds the sixth, 'coverage' / tpl_coverage — the
+   "someone is covering your pool" text). Overrides live
    on the business's texting row (tpl_enroute / tpl_checkin /
-   tpl_checkout / tpl_dose / tpl_alert), NULL = the standard
+   tpl_checkout / tpl_dose / tpl_alert / tpl_coverage), NULL = the standard
    wording; the text-sending function reads them at send time
    and falls back to the standard wording for anything unusable.
    {business} is the locked element: the card refuses to save a
@@ -8005,17 +8202,21 @@ if($('btn-brand-save')) $('btn-brand-save').addEventListener('click', function()
    wording as its samples — the registration flow is untouched,
    and the email wording is out of scope entirely. */
 var SMS_TEMPLATE_MAX = 480;
-var SMS_TEMPLATE_EVENTS = ['enroute', 'checkin', 'checkout', 'dose', 'alert'];
+var SMS_TEMPLATE_EVENTS = ['enroute', 'checkin', 'checkout', 'dose', 'alert', 'coverage'];
 var SMS_TEMPLATE_LABELS = {
   enroute: 'On my way heads-up', checkin: 'Arrival', checkout: 'Service complete',
-  dose: 'Chlorine dose', alert: 'Low chlorine alert'
+  dose: 'Chlorine dose', alert: 'Low chlorine alert', coverage: 'Coverage confirmed'
 };
 var SMS_TEMPLATE_DEFAULTS = {
   enroute: 'Hi {first_name}! {tech_name} from {business} will arrive within 15-20 minutes to service your pool',
   checkin: '{business}: Hi {first_name}, {tech_name} is here to service your pool.',
   checkout: '{business}: Hi {first_name}, your pool service is complete. Thank you! {added}',
   dose: '{business}: Hi {first_name}, your system just added chlorine to your pool ({dose_minutes} min dose).',
-  alert: "{business}: Hi {first_name}, your pool's chlorine is running low. We're already on it — no action needed from you."
+  alert: "{business}: Hi {first_name}, your pool's chlorine is running low. We're already on it — no action needed from you.",
+  // Phase 54: {tech} is the covering tech's FIRST name (the
+  // other events' {tech_name} carries the full name) — Carter's
+  // wording for the coverage-confirmed text.
+  coverage: '{business}: Hi {first_name}, hang tight — {tech} is on route to service your pool.'
 };
 var textTemplates = null;
 // One verdict for a template box: blank → { value: null } (the
@@ -8035,6 +8236,7 @@ function smsTemplateSamples(){
   return {
     first_name: 'Maria',
     tech_name: (me && me.name ? String(me.name).trim().split(/\s+/)[0] : '') || 'Jake',
+    tech: (me && me.name ? String(me.name).trim().split(/\s+/)[0] : '') || 'Jake',
     business: brandNameOf(business),
     dashboard_link: 'https://maria.genesischemflow.com/?pool=sample',
     added: 'Added: 16 fl oz Acid · 1 lbs Chlorine',
@@ -8048,7 +8250,7 @@ function smsTemplateSamples(){
 function renderSmsTemplateText(tpl, vals){
   var hasLink = tpl.indexOf('{dashboard_link}') >= 0;
   var out = tpl.replace(/\{([^{}]*)\}/g, function(m, key){
-    if(key === 'first_name' || key === 'tech_name' || key === 'business' ||
+    if(key === 'first_name' || key === 'tech_name' || key === 'tech' || key === 'business' ||
        key === 'dashboard_link' || key === 'added' || key === 'dose_minutes'){
       return String(vals[key] || '');
     }
@@ -8070,13 +8272,16 @@ function smsDefaultText(event, s){
   if(event === 'dose') return s.business + ': ' + hi + 'your system just added chlorine to your pool' +
     (s.dose_minutes ? ' (' + s.dose_minutes + ' min dose)' : '') + '.' +
     (s.dashboard_link ? ' ' + s.dashboard_link : '');
+  if(event === 'coverage') return s.business + ': ' + hi + 'hang tight — ' + (s.tech || s.tech_name || 'Your technician') +
+    ' is on route to service your pool.' +
+    (s.dashboard_link ? ' ' + s.dashboard_link : '');
   return s.business + ': ' + hi + "your pool's chlorine is running low. We're already on it — no action needed from you." +
     (s.dashboard_link ? ' ' + s.dashboard_link : '');
 }
 function renderTextTemplates(){
   if(!me || me.role !== 'owner') return;
   if(!$('templates-card')) return;
-  sb.from('business_texting').select('tpl_enroute,tpl_checkin,tpl_checkout,tpl_dose,tpl_alert').eq('business_id', me.business_id).maybeSingle().then(function(r){
+  sb.from('business_texting').select('tpl_enroute,tpl_checkin,tpl_checkout,tpl_dose,tpl_alert,tpl_coverage').eq('business_id', me.business_id).maybeSingle().then(function(r){
     textTemplates = (r && r.data) || {};
     SMS_TEMPLATE_EVENTS.forEach(function(ev){
       var ta = $('tpl-' + ev);
@@ -8680,6 +8885,72 @@ function notifyCoverageEmail(requestId, event){
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
 }
+// Phase 54: candidate texts for a new coverage request — one
+// fire-and-forget send-sms 'coverage_alert' invoke per
+// candidate. send-sms itself applies the business's texting
+// gate (registration approved + a number provisioned — the
+// same check every send-sms send uses) and texts only a
+// candidate with a phone on file; without either it sends
+// nothing, and the in-app notification + email carry on
+// unchanged. The text's link deep-links into the app's
+// Notifications tab on this request (no standalone page).
+function notifyCoverageSms(requestId, cands){
+  (cands || []).forEach(function(c){
+    try {
+      var p = sb.functions.invoke('send-sms', { body: { request_id: requestId, tech_id: c.tech_id, event: 'coverage_alert' } });
+      if(p && p.catch) p.catch(function(){});
+    } catch(e){ /* ignore */ }
+  });
+}
+// Phase 54: the covered pool's CUSTOMER hears that someone is
+// covering — fired ONLY when an accept becomes final (the
+// covAccept auto-approval branch, the owner's Approve in
+// covDecide, or an owner Assign in covAssign), never when a
+// request is created and never for a still-pending accept.
+// Both customer senders key off the request row and enforce
+// the customer's own notification settings before sending:
+// visit-email (event 'coverage') and send-sms (event
+// 'coverage' — the Phase 49 tpl_coverage wording).
+function notifyCoverageCustomer(requestId){
+  try {
+    var p1 = sb.functions.invoke('visit-email', { body: { request_id: requestId, event: 'coverage' } });
+    if(p1 && p1.catch) p1.catch(function(){});
+    var p2 = sb.functions.invoke('send-sms', { body: { request_id: requestId, event: 'coverage' } });
+    if(p2 && p2.catch) p2.catch(function(){});
+  } catch(e){ /* ignore */ }
+}
+/* The ONE coverage-request creation path (Phase 7; shared
+   since Phase 54): rank the candidates, insert the request +
+   candidate rows, then notify — the in-app feed item (Phase
+   23) derives from these rows, coverage-email 'requested'
+   emails the candidates, notifyCoverageSms texts them when
+   the business's texting is set up. Resolves the request row,
+   or null when there is nobody else to ask; rejects on a
+   failed insert. The coverage form submits through here, and
+   the next-stop popup submits through here too — the popup
+   just passes today's date and the default (empty) reason,
+   so both paths create identical requests. */
+function createCoverageRequest(customer, serviceDate, reason){
+  return computeCoverageCandidates(customer, serviceDate).then(function(cands){
+    if(!cands.length) return null;
+    return sb.from('coverage_requests').insert({
+      business_id: me.business_id, requester_id: me.id, customer_id: customer.id,
+      service_date: serviceDate, reason: reason || null, status: 'open'
+    }).select().single().then(function(r){
+      if(r.error) throw r.error;
+      var req = r.data;
+      var rows = cands.map(function(c){
+        return { request_id: req.id, tech_id: c.tech_id, rank: c.rank, distance_km: c.distance_km, status: 'notified' };
+      });
+      return sb.from('coverage_candidates').insert(rows).then(function(r2){
+        if(r2.error) throw r2.error;
+        notifyCoverageEmail(req.id, 'requested');
+        notifyCoverageSms(req.id, cands);
+        return req;
+      });
+    });
+  });
+}
 
 /* Candidate ranking: reuse the Map's geocode cache (geoCache /
    geoCacheSet, keyed by exact address text). Cache misses are
@@ -8797,37 +9068,15 @@ $('btn-cov-submit').addEventListener('click', function(){
   var btn = $('btn-cov-submit');
   btn.disabled = true; btn.textContent = 'Finding closest techs…';
   var reset = function(){ btn.disabled = false; btn.textContent = 'Send request'; };
-  computeCoverageCandidates(customer, serviceDate).then(function(cands){
-    if(!cands.length){
-      showErr('cov-err', 'No one else is on your team to ask yet.');
-      reset();
-      return null;
-    }
-    return sb.from('coverage_requests').insert({
-      business_id: me.business_id, requester_id: me.id, customer_id: customer.id,
-      service_date: serviceDate, reason: reason, status: 'open'
-    }).select().single().then(function(r){
-      if(r.error){ showErr('cov-err', r.error.message); return null; }
-      var req = r.data;
-      var rows = cands.map(function(c){
-        return { request_id: req.id, tech_id: c.tech_id, rank: c.rank, distance_km: c.distance_km, status: 'notified' };
-      });
-      return sb.from('coverage_candidates').insert(rows).then(function(r2){
-        if(r2.error){ showErr('cov-err', r2.error.message); return null; }
-        notifyCoverageEmail(req.id, 'requested');
-        return req;
-      });
-    });
-  }).then(function(req){
+  createCoverageRequest(customer, serviceDate, reason).then(function(req){
     reset();
-    if(req){
-      covFormCustomer = null;
-      $('cov-form-card').classList.add('hidden');
-      showTab('coverage');
-    }
-  }).catch(function(){
+    if(!req){ showErr('cov-err', 'No one else is on your team to ask yet.'); return; }
+    covFormCustomer = null;
+    $('cov-form-card').classList.add('hidden');
+    showTab('coverage');
+  }).catch(function(err){
     reset();
-    showErr('cov-err', 'Could not send the request. Check your connection and try again.');
+    showErr('cov-err', (err && err.message) || 'Could not send the request. Check your connection and try again.');
   });
 });
 
@@ -8956,6 +9205,20 @@ function renderCoverage(){
     });
   });
 }
+// Pure (exercised in Node): the outcome of an accept under
+// the business's coverage approval settings — auto-approved
+// (the accept is FINAL the moment it lands) or pending the
+// owner's decision (final only when covDecide approves it).
+// The Phase 54 customer notice keys off exactly this: final
+// here → the customer is notified now; pending → notified at
+// the owner's approval, never before.
+function coverageAcceptOutcome(settings, techId){
+  var s = settings || {};
+  var mode = s.coverage_auto || 'manual';
+  var list = s.coverage_auto_techs || [];
+  var auto = mode === 'team' || (mode === 'list' && list.indexOf(techId) >= 0);
+  return { auto: auto, status: auto ? 'approved' : 'pending_approval' };
+}
 function covAccept(reqId){
   // Claim first: the update only lands while the request is still
   // open, so a second tech accepting at the same moment gets no row
@@ -8972,16 +9235,18 @@ function covAccept(reqId){
       sb.from('coverage_candidates').update({ status: 'accepted' })
         .eq('request_id', reqId).eq('tech_id', me.id)
         .then(function(){
-          var s = (business && business.settings) || {};
-          var mode = s.coverage_auto || 'manual';
-          var list = s.coverage_auto_techs || [];
-          var auto = mode === 'team' || (mode === 'list' && list.indexOf(me.id) >= 0);
+          var outcome = coverageAcceptOutcome((business && business.settings) || {}, me.id);
+          var auto = outcome.auto;
           var patch = auto
             ? { status: 'approved', decided_at: new Date().toISOString(), decided_by: null }
             : { status: 'pending_approval' };
           sb.from('coverage_requests').update(patch).eq('id', reqId).then(function(r2){
             if(!r2.error){
               notifyCoverageEmail(reqId, auto ? 'approved' : 'accepted');
+              // Phase 54: an auto-approved accept is final —
+              // the customer hears who is covering. A pending
+              // accept notifies nobody yet (see covDecide).
+              if(auto) notifyCoverageCustomer(reqId);
               showOk('cov-view-ok', auto ? 'You are covering this stop — approved automatically.' : 'Accepted — sent to your employer for approval.');
             }
             renderCoverage();
@@ -9001,6 +9266,10 @@ function covDecide(reqId, approve){
     : { status: 'denied', decided_by: me.id, decided_at: new Date().toISOString() };
   sb.from('coverage_requests').update(patch).eq('id', reqId).then(function(r){
     if(!r.error) notifyCoverageEmail(reqId, approve ? 'approved' : 'denied');
+    // Phase 54: the owner's approval is where a pending accept
+    // becomes final — the customer hears who is covering now,
+    // and only now. A denial sends the customer nothing.
+    if(!r.error && approve) notifyCoverageCustomer(reqId);
     renderCoverage();
     renderRoute();
   });
@@ -9016,6 +9285,9 @@ function covAssign(reqId, techId){
         sb.from('coverage_candidates').update({ status: 'accepted' })
           .eq('request_id', reqId).eq('tech_id', techId).then(function(){});
         notifyCoverageEmail(reqId, 'approved');
+        // Phase 54: an owner assignment is final the moment it
+        // lands — same customer notice as a final accept.
+        notifyCoverageCustomer(reqId);
         showOk('cov-view-ok', 'Assigned and approved.');
       }
       renderCoverage();

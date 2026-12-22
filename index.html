@@ -60,6 +60,18 @@
   .rowbtns a, .rowbtns button{ flex:1; text-align:center; text-decoration:none; }
   a.btnlink{ display:block; text-align:center; background:#fff; border:1px solid var(--teal); color:var(--teal); border-radius:10px; padding:10px; font-size:14px; font-weight:600; }
   .hidden{ display:none !important; }
+  /* Phase 54: the next-stop popup — a fixed overlay card that
+     appears on its own when a checkout lands; the deep-linked
+     coverage notification gets a highlight ring in the feed. */
+  .ns-overlay{ position:fixed; inset:0; background:rgba(10,25,32,.55); z-index:1200;
+    display:flex; align-items:center; justify-content:center; padding:18px; }
+  .ns-card{ background:var(--card); border-radius:16px; padding:20px; width:100%;
+    max-width:420px; box-shadow:0 12px 40px rgba(0,0,0,.35); }
+  .ns-card h3{ margin:0 0 2px; font-size:20px; }
+  .ns-eyebrow{ font-size:12px; font-weight:700; letter-spacing:.08em; color:var(--teal); margin:0 0 6px; }
+  .ns-actions{ display:flex; flex-direction:column; gap:8px; margin-top:14px; }
+  .ns-actions button{ min-height:48px; }
+  .cov-focus{ outline:3px solid var(--teal); outline-offset:2px; border-radius:10px; }
   .stopcard{ cursor:pointer; }
   .stopcard:active{ background:#f4fafb; }
   /* Phase 32: manual route rearrange — arrow buttons and the
@@ -764,7 +776,7 @@
       <div class="card owner-card" id="templates-card">
         <h3>Text message templates</h3>
         <p class="muted">Rewrite the wording of the texts your customers get. Leave a message blank to keep the standard wording — the preview under each box shows exactly what customers receive. Your carrier filing uses the standard wording — edits are fine, just keep the business name in every message.</p>
-        <p class="muted">Placeholders you can use: <b>{first_name}</b> the customer's first name · <b>{tech_name}</b> the technician's name · <b>{business}</b> your brand name (must appear in every message) · <b>{dashboard_link}</b> the customer's private dashboard link · <b>{added}</b> the chemicals-added line (service complete only) · <b>{dose_minutes}</b> the dose length in minutes (chlorine dose only). If a message leaves out {dashboard_link}, the link is added at the end for you. Replying STOP or HELP is handled by the carriers — it is not part of the wording.</p>
+        <p class="muted">Placeholders you can use: <b>{first_name}</b> the customer's first name · <b>{tech_name}</b> the technician's name · <b>{tech}</b> the covering technician's first name (coverage confirmed only) · <b>{business}</b> your brand name (must appear in every message) · <b>{dashboard_link}</b> the customer's private dashboard link · <b>{added}</b> the chemicals-added line (service complete only) · <b>{dose_minutes}</b> the dose length in minutes (chlorine dose only). If a message leaves out {dashboard_link}, the link is added at the end for you. Replying STOP or HELP is handled by the carriers — it is not part of the wording.</p>
         <label for="tpl-enroute">On my way heads-up</label>
         <p class="muted">Sent when your tech taps On my way, for customers whose arrival text is set to before arrival.</p>
         <textarea id="tpl-enroute" rows="3" maxlength="480" placeholder="Hi {first_name}! {tech_name} from {business} will arrive within 15-20 minutes to service your pool"></textarea>
@@ -790,6 +802,11 @@
         <textarea id="tpl-alert" rows="3" maxlength="480" placeholder="{business}: Hi {first_name}, your pool's chlorine is running low. We're already on it — no action needed from you."></textarea>
         <div class="rowbtns"><span class="muted" id="tpl-count-alert">0 / 480</span><button class="ghost small" id="btn-tpl-reset-alert">Reset to standard wording</button></div>
         <p class="muted" id="tpl-preview-alert"></p>
+        <label for="tpl-coverage">Coverage confirmed</label>
+        <p class="muted">Sent when a teammate's coverage of this pool is confirmed — the customer hears who is coming instead. Follows the customer's arrival-notification settings.</p>
+        <textarea id="tpl-coverage" rows="3" maxlength="480" placeholder="{business}: Hi {first_name}, hang tight — {tech} is on route to service your pool."></textarea>
+        <div class="rowbtns"><span class="muted" id="tpl-count-coverage">0 / 480</span><button class="ghost small" id="btn-tpl-reset-coverage">Reset to standard wording</button></div>
+        <p class="muted" id="tpl-preview-coverage"></p>
         <button class="primary" id="btn-tpl-save">Save text wording</button>
         <div class="ok" id="tpl-ok"></div>
         <div class="err" id="tpl-err"></div>
@@ -917,6 +934,22 @@
     </div>
   </section>
 </main>
+
+<!-- Phase 54: the next-stop popup. Shown by app.js after a
+     checkout lands, for the tech's own next stop only. -->
+<div class="ns-overlay hidden" id="nextstop-overlay">
+  <div class="ns-card">
+    <p class="ns-eyebrow">NEXT STOP</p>
+    <h3 id="ns-name"></h3>
+    <div class="muted" id="ns-address"></div>
+    <div class="ns-actions">
+      <button class="primary" id="btn-ns-enroute">On my way</button>
+      <button class="ghost" id="btn-ns-coverage">Request coverage</button>
+      <button class="ghost" id="btn-ns-close">Not now</button>
+    </div>
+    <div class="err" id="ns-note"></div>
+  </div>
+</div>
 
 <nav class="tabs hidden" id="tabbar">
   <button data-tab="route" class="active">Routes</button>
