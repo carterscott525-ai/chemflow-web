@@ -3751,6 +3751,7 @@ function dueInfo(eq){
 function loadCustomersCache(){
   return sb.from('customers').select('*').eq('business_id', me.business_id).eq('active', true).order('name').then(function(r){
     customersCache = r.data || [];
+    resyncAllPairings(); // Phase 55: once-per-session pairing-sync safety net (owner only, no-ops until business + endpoint are loaded)
     return customersCache;
   });
 }
@@ -6056,6 +6057,46 @@ function notifyPairing(c){
   });
 }
 
+/* ---------------- Phase 55: pairing-sync self-healing -------------- */
+// Dec 22, 2026 (Jdog): a pairing whose write-through was skipped —
+// the business had no device_endpoint when the plug was paired —
+// left the device backend with NO row for the pool, and every dose
+// failed with the generic 'try again' because the backend rejected
+// the pool's link as invalid. Two app-side safety nets (the primary
+// fix is the database-driven pairing-sync Edge Function, which
+// fires server-to-server on every devices change):
+// 1. Once per session, an owner's app re-sends pairingSync for
+//    every customer that has any device paired. The sync is
+//    idempotent (the backend matches by slug/token), so this
+//    quietly heals any pairing whose original sync was skipped.
+// 2. A dose whose response is the backend's invalid-link error
+//    re-sends that pool's pairingSync on the spot and reports
+//    'Setup repaired — dose again' (doseReasonText 'invalid_link')
+//    instead of the generic failure.
+var pairingResyncDone = false;
+function resyncAllPairings(){
+  if(pairingResyncDone) return;
+  if(!me || me.role !== 'owner' || !business || !business.device_endpoint) return;
+  pairingResyncDone = true;
+  sb.from('devices').select('customer_id').eq('business_id', me.business_id).not('customer_id', 'is', null).then(function(r){
+    if(r.error) return;
+    var seen = {};
+    (r.data || []).forEach(function(d){
+      if(!d.customer_id || seen[d.customer_id]) return;
+      seen[d.customer_id] = true;
+      var c = customersCache.filter(function(x){ return x.id === d.customer_id; })[0];
+      if(c) notifyPairing(c);
+    });
+  });
+}
+// Pure (exercised in Node): the device backend answers a pool it
+// has never heard of with { error: 'This dashboard link is
+// invalid or has been turned off. ...' } — the shape both the
+// live-data and dose calls return in that case.
+function isInvalidLinkRes(res){
+  return !!(res && typeof res.error === 'string' && /invalid/i.test(res.error));
+}
+
 /* ---------------- Phase 8: in-app live probe view + manual refresh ---------------- */
 // The Customer dashboard card in the customer detail carries a live
 // probe section — tiles plus a "Live probe · <time>" source line —
@@ -6439,6 +6480,7 @@ function doseReasonText(reason){
     case 'no_dispenser': return 'No dispenser is paired to this pool.';
     case 'locked': return 'A dose was just started for this pool — wait a few minutes.';
     case 'not_running': return 'No dose is running for this pool right now.';
+    case 'invalid_link': return 'Setup repaired — dose again.';
     case 'timeout': return 'Dosing timed out — it may or may not have started. Check this pool before re-dosing.';
     default: return 'Dosing didn\u2019t start — try again.';
   }
@@ -6450,6 +6492,11 @@ function doseCustomer(c, done){
     if(!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   }).then(function(res){
+    // Phase 55: the backend has never heard of this pool (its
+    // pairing sync was skipped) — repair the setup on the spot by
+    // re-sending the pairing sync, and say so, instead of leaving
+    // the generic failure. The next dose should go through.
+    if(isInvalidLinkRes(res)){ notifyPairing(c); done({ dosed: false, reason: 'invalid_link' }); return; }
     // Phase 34: doseSeconds rides along on a successful start so
     // the detail button can count the dose down. The bulk-dose
     // panel reads only dosed/reason, so it is unaffected.

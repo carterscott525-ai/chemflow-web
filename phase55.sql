@@ -1,0 +1,55 @@
+-- ChemFlow Web — Phase 55: automated pairing sync (Dec 22, 2026).
+-- Goal (Carter): a registered/paired device must be doseable, with
+-- no step depending on a person or on the app being open at the
+-- right moment. Triggered by the Jdog failure: Genesis Pool And
+-- Spa had no device_endpoint when its plug was paired, the app's
+-- best-effort pairing write-through silently skipped, the device
+-- backend had no pool row, and every dose failed generically.
+--
+-- Already in place before this phase:
+--   * businesses.device_endpoint auto-fill: trigger
+--     fill_business_device_endpoint (BEFORE INSERT ON businesses)
+--     copies the platform endpoint to every new business.
+--     Installed + verified Dec 22, 2026 (rolled-back test insert).
+--   * CRM device registration takes the device type from Tuya's
+--     own product data (CRM-side, no SQL).
+--
+-- This phase:
+--   1. Edge Function `pairing-sync` (functions/pairing-sync) —
+--      receives a Database Webhook for public.devices and re-sends
+--      pairingSync to the business's device backend
+--      server-to-server. No SQL objects are required for it; the
+--      setup is dashboard-side:
+--        a. Deploy the function (Edge Functions → pairing-sync).
+--        b. Add function secret PAIRING_SYNC_SECRET (any long
+--           random value; the webhook sends it as a header).
+--        c. Database → Webhooks: create a webhook on
+--           public.devices for INSERT, UPDATE, DELETE →
+--           Supabase Edge Function `pairing-sync`, with HTTP
+--           header  x-pairing-secret: <same value as (b)>.
+--   2. App v61 safety nets (app.js, no SQL):
+--        a. Owners' apps re-send pairingSync for every paired
+--           customer once per session (resyncAllPairings).
+--        b. A dose answered with the backend's invalid-link error
+--           re-sends that pool's pairingSync and reports
+--           'Setup repaired — dose again' (reason 'invalid_link').
+--
+-- Nothing in this file needs to be run in the SQL editor; it is
+-- the phase's record. (If the endpoint trigger above is ever
+-- missing, its definition is:)
+--
+--   CREATE OR REPLACE FUNCTION public.fill_business_device_endpoint()
+--   RETURNS trigger AS $$
+--   BEGIN
+--     IF NEW.device_endpoint IS NULL OR NEW.device_endpoint = '' THEN
+--       SELECT device_endpoint INTO NEW.device_endpoint
+--       FROM public.businesses
+--       WHERE device_endpoint IS NOT NULL AND device_endpoint <> ''
+--       ORDER BY created_at ASC LIMIT 1;
+--     END IF;
+--     RETURN NEW;
+--   END;
+--   $$ LANGUAGE plpgsql;
+--   CREATE TRIGGER trg_fill_business_device_endpoint
+--     BEFORE INSERT ON public.businesses
+--     FOR EACH ROW EXECUTE FUNCTION public.fill_business_device_endpoint();
