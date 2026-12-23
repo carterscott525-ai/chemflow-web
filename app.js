@@ -696,6 +696,9 @@ function loadTemplate(){
 function showTab(name){
   // Phase 16: no home/tab navigation while recovery mode is active.
   if(guardAppEntry()) return;
+  // Phase 54.1: leaving (or not entering) Notifications drops any
+  // pending coverage deep-link highlight.
+  if(name !== 'notifications') covFocusRequestId = null;
   // Phase 18: the Settings tab opens for every signed-in user,
   // but the business-settings cards stay owner-only (Carter,
   // 2026-11-28: techs change nothing permanent) — they are hidden
@@ -7307,6 +7310,13 @@ function coverageFeedItem(ci){
    another business's), the Coverage tab opens directly. The
    parameter is consumed once and stripped from the URL. */
 var APP_BASE_URL = 'https://app.genesischemflow.com';
+// Phase 54.1: the coverage request a ?cov= deep link is pointing
+// at. drawNotifFeed renders the cov-focus class from THIS state,
+// so the highlight survives the feed's re-renders (a one-off
+// classList.add on the row did not — the next render wiped it).
+// Cleared when the user taps any notification row or switches
+// to a tab other than Notifications.
+var covFocusRequestId = null;
 function coverageDeepLinkFor(requestId){
   return APP_BASE_URL + '/?cov=' + encodeURIComponent(requestId || '');
 }
@@ -7322,6 +7332,7 @@ function handleCoverageDeepLink(){
   openCoverageRequest(reqId);
 }
 function openCoverageRequest(requestId){
+  covFocusRequestId = requestId;
   showTab('notifications');
   refreshNotifications().then(function(){
     drawNotifFeed();
@@ -7331,10 +7342,7 @@ function openCoverageRequest(requestId){
     });
     if(idx < 0){ showTab('coverage'); return; }
     var row = document.querySelector('[data-notif="' + idx + '"]');
-    if(row){
-      row.classList.add('cov-focus');
-      if(row.scrollIntoView) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
+    if(row && row.scrollIntoView) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
   });
 }
 
@@ -7982,13 +7990,17 @@ function drawNotifFeed(){
   var el = $('notif-feed');
   if(!notifFeed.length){ el.innerHTML = '<p class="muted">No notifications.</p>'; return; }
   el.innerHTML = notifFeed.map(function(it, i){
-    return '<div class="stepitem" data-notif="' + i + '" style="cursor:pointer"><span style="flex:1">' + esc(it.customer.name) +
+    // Phase 54.1: the deep-link highlight is render state — the
+    // matching coverage row is BORN with the cov-focus class.
+    var focusCls = (it.kind === 'coverage' && covFocusRequestId && it.requestId === covFocusRequestId) ? ' cov-focus' : '';
+    return '<div class="stepitem' + focusCls + '" data-notif="' + i + '" style="cursor:pointer"><span style="flex:1">' + esc(it.customer.name) +
       '<div class="muted">' + esc(it.line1) + '</div>' +
       (it.line2 ? '<div class="muted">' + esc(it.line2) + '</div>' : '') +
       '</span>' + (it.chip ? '<span class="chip' + (it.chipWarn ? ' warn' : '') + '">' + esc(it.chip) + '</span>' : '') + '</div>';
   }).join('');
   Array.prototype.forEach.call(document.querySelectorAll('[data-notif]'), function(row){
     row.addEventListener('click', function(){
+      covFocusRequestId = null; // Phase 54.1: any tap consumes the highlight
       var it = notifFeed[Number(row.getAttribute('data-notif'))];
       // Phase 23: coverage items tap through to the Coverage tab,
       // everything else keeps opening the customer.
