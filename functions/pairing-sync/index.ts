@@ -45,7 +45,11 @@ async function rest(path: string): Promise<Response> {
 
 async function one(path: string): Promise<Record<string, unknown> | null> {
   const r = await rest(path);
-  if (!r.ok) return null;
+  // Audit fix (Phase 55 follow-up): a PostgREST ERROR is not the
+  // same as "not found". Conflating them turned transient database
+  // errors into permanent silent skips. Throw so the caller can
+  // answer 500 and let the webhook retry.
+  if (!r.ok) throw new Error("PostgREST " + r.status + " on " + path.split("?")[0]);
   const rows = await r.json().catch(() => null);
   return Array.isArray(rows) && rows.length ? rows[0] : null;
 }
@@ -59,16 +63,24 @@ async function syncCustomer(businessId: string, customerId: string): Promise<Res
 
   const cust = await one(
     "customers?id=eq." + encodeURIComponent(customerId) +
-      "&select=slug,name,address,dashboard_token,dose_seconds",
+      "&select=slug,name,address,dashboard_token,dose_seconds,business_id",
   );
   if (!cust || !cust.slug) return json({ ok: true, skipped: "customer not found" });
+  // Audit fix: never sync one business's customer to another
+  // business's endpoint (the service role bypasses RLS, so this
+  // check is the only guard against a misrouted payload).
+  if (String(cust.business_id || "") !== businessId) {
+    return json({ ok: false, skipped: "customer belongs to a different business" });
+  }
 
   const devRes = await rest(
     "devices?customer_id=eq." + encodeURIComponent(customerId) + "&select=device_id,device_type",
   );
-  const devs: Array<Record<string, unknown>> = devRes.ok
-    ? await devRes.json().catch(() => [])
-    : [];
+  // Audit fix: a FAILED devices read must not become a blank sync
+  // (empty probe/dispenser would erase the backend's pairing for
+  // this pool). Throw → 500 → the webhook retries.
+  if (!devRes.ok) throw new Error("devices read failed: PostgREST " + devRes.status);
+  const devs: Array<Record<string, unknown>> = await devRes.json().catch(() => []);
   let probe = "", dispenser = "";
   for (const d of devs) {
     if (d.device_type === "probe") probe = String(d.device_id || "");
@@ -90,14 +102,22 @@ async function syncCustomer(businessId: string, customerId: string): Promise<Res
     url += "&doseSecs=" + Math.floor(Number(ds));
   }
 
-  let backend: unknown = null;
+  let backend: { ok?: unknown } | null = null;
   try {
-    const r = await fetch(url, { redirect: "follow" });
+    const r = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(12000) });
     backend = await r.json().catch(() => null);
     if (!r.ok) return json({ ok: false, stage: "backend http", status: r.status }, 500);
   } catch (e) {
     // Network-level failure: a 500 lets the webhook retry later.
     return json({ ok: false, stage: "backend fetch", error: String(e) }, 500);
+  }
+  // Audit fix: the Apps Script backend answers handler errors as
+  // HTTP 200 with { ok: false }. Counting that as success meant
+  // the webhook never retried a failed sync. Treat it as a
+  // failure (500 → webhook retry), and an unparseable body the
+  // same way.
+  if (!backend || backend.ok !== true) {
+    return json({ ok: false, stage: "backend not ok", backend }, 500);
   }
   return json({ ok: true, backend });
 }
@@ -122,5 +142,12 @@ Deno.serve(async (req: Request) => {
     // Pairing rows with no customer (free devices) need no sync.
     return json({ ok: true, skipped: "no customer on row" });
   }
-  return syncCustomer(businessId, customerId);
+  try {
+    return await syncCustomer(businessId, customerId);
+  } catch (e) {
+    // Transient read failures land here (one() throws on PostgREST
+    // errors): a 500 lets the webhook retry instead of the sync
+    // being silently skipped forever.
+    return json({ ok: false, stage: "sync", error: String(e) }, 500);
+  }
 });
