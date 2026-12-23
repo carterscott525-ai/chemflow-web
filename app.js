@@ -3478,6 +3478,23 @@ $('btn-cust-save').addEventListener('click', function(){
   if(!restoreCust) return;
   var finishSave = function(r){
     if(r.error){ restoreCust(); showErr('cust-err', r.error.message); return; }
+    // Phase 55 audit fix: a dose-length (or name/address) change
+    // made in THIS form never reached the device backend — this
+    // save path had no notifyPairing call, so the backend kept
+    // dosing the old length under the old name. Sync the pool
+    // whenever an edit changes any of those fields. (New
+    // customers have no devices yet, so there is nothing to sync.)
+    if(editingCustomerId){
+      var exC = customersCache.filter(function(x){ return x.id === editingCustomerId; })[0];
+      if(exC && (exC.dose_seconds !== row.dose_seconds || exC.name !== row.name ||
+          (row.address !== undefined && exC.address !== row.address))){
+        var mergedC = Object.assign({}, exC);
+        mergedC.dose_seconds = row.dose_seconds;
+        mergedC.name = row.name;
+        if(row.address !== undefined) mergedC.address = row.address;
+        notifyPairing(mergedC);
+      }
+    }
     var done = function(){ restoreCust(); resetCustomerForm(); renderDirectory(); renderRoute(); };
     if(!editingCustomerId && r.data){
       sb.from('bodies_of_water').insert({ business_id: me.business_id, customer_id: r.data.id, name: 'Main Pool' }).then(done);
@@ -5849,6 +5866,8 @@ function renderDetailDevices(c){
   showErr('cd-dose-err',''); showOk('cd-dose-ok','');
   $('cd-dose-secs').value = doseSecondsFieldValue(c);
   sb.from('devices').select('*').eq('customer_id', c.id).then(function(r){
+    if(detailCustomer !== c) return; // page moved on; never draw one pool's devices on another pool's page
+    if(r.error){ showOk('cd-pair-ok',''); showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' })); return; }
     detailDevices = { probe: null, dispenser: null };
     (r.data || []).forEach(function(d){ detailDevices[d.device_type] = d; });
     drawPairState();
@@ -5941,6 +5960,7 @@ function claimDeviceCode(code, type){
 }
 function pairDevice(type){
   if(!detailCustomer) return;
+  var targetCustomer = detailCustomer;
   if(me.role !== 'owner'){ showErr('cd-pair-err', pairVerdictText({ kind: 'not-owner' })); return; }
   showErr('cd-pair-err',''); showOk('cd-pair-ok','');
   var deviceId = ($(type === 'probe' ? 'cd-probe-id' : 'cd-disp-id').value || '').trim();
@@ -5948,52 +5968,71 @@ function pairDevice(type){
   // Step 1: a device already in this business's registry (registered
   // in Settings, or paired before Phase 28) pairs directly.
   sb.from('devices').select('*').eq('business_id', me.business_id).eq('device_id', deviceId).maybeSingle().then(function(r){
+    if(detailCustomer !== targetCustomer) return; // the code was typed for the page that was open at tap time
     if(r.error){ showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' })); return; }
     if(r.data){
       if(r.data.device_type !== type){ showErr('cd-pair-err', pairVerdictText({ kind: 'wrong-type', actualType: r.data.device_type, requestedType: type })); return; }
-      finishPairDevice(type, r.data);
+      finishPairDevice(type, r.data, targetCustomer);
       return;
     }
     // Step 2: redeem the Genesis sale code — this is what adds a
     // newly bought device to the business, right here on the
     // customer's page, with no other step anywhere else.
     claimDeviceCode(deviceId, type).then(function(res){
+      if(detailCustomer !== targetCustomer) return;
       if(res.error){ showErr('cd-pair-err', res.error); return; }
-      finishPairDevice(type, res.device);
-    }).catch(function(){ showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' })); });
+      finishPairDevice(type, res.device, targetCustomer);
+    }).catch(function(){
+      if(detailCustomer === targetCustomer) showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' }));
+    });
   });
 }
-function finishPairDevice(type, dev){
-  if(dev.customer_id && dev.customer_id !== detailCustomer.id){ showErr('cd-pair-err', pairVerdictText({ kind: 'paired-elsewhere' })); return; }
+function finishPairDevice(type, dev, targetCustomer){
+  var c = targetCustomer || detailCustomer;
+  if(!c || detailCustomer !== c) return;
+  if(dev.customer_id && dev.customer_id !== c.id){ showErr('cd-pair-err', pairVerdictText({ kind: 'paired-elsewhere' })); return; }
   // One device of each type per customer: free the current one first.
   var clearOld = (detailDevices[type] && detailDevices[type].id !== dev.id)
     ? sb.from('devices').update({ customer_id: null }).eq('id', detailDevices[type].id)
     : Promise.resolve();
-  Promise.resolve(clearOld).then(function(){
-    sb.from('devices').update({ customer_id: detailCustomer.id }).eq('id', dev.id).then(function(u){
+  Promise.resolve(clearOld).then(function(clearRes){
+    if(detailCustomer !== c) return;
+    // If freeing the old device failed, do not attach the new one:
+    // that would leave two devices of one type on the pool and the
+    // backend sync would pick between them unpredictably.
+    if(clearRes && clearRes.error){ showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' })); return; }
+    sb.from('devices').update({ customer_id: c.id }).eq('id', dev.id).then(function(u){
+      if(detailCustomer !== c) return;
       if(u.error){ showErr('cd-pair-err', pairVerdictText({ kind: 'save-failed' })); return; }
       // Phase 35: flag the automatic live check BEFORE the redraw
       // (drawPairState runs it once the fresh state is on screen),
       // and write the verdict AFTER renderDetailDevices — it
       // clears the ok/err lines on entry, so writing first would
       // wipe the verdict before the employer ever sees it.
-      pairCheckAfterDraw = detailCustomer;
-      renderDetailDevices(detailCustomer);
-      showOk('cd-pair-ok', pairVerdictText({ kind: 'paired', type: type, customerName: detailCustomer.name }));
-      notifyPairing(detailCustomer);
+      pairCheckAfterDraw = c;
+      renderDetailDevices(c);
+      showOk('cd-pair-ok', pairVerdictText({ kind: 'paired', type: type, customerName: c.name }));
+      notifyPairing(c);
     });
   });
 }
 function unpairDevice(type){
   if(!detailCustomer) return;
+  var c = detailCustomer;
   var dev = detailDevices[type];
   if(!dev) return;
   showErr('cd-pair-err',''); showOk('cd-pair-ok','');
   sb.from('devices').update({ customer_id: null }).eq('id', dev.id).then(function(r){
-    if(r.error){ showErr('cd-pair-err', pairVerdictText({ kind: 'unpair-failed' })); return; }
-    renderDetailDevices(detailCustomer);
+    if(r.error){
+      if(detailCustomer === c) showErr('cd-pair-err', pairVerdictText({ kind: 'unpair-failed' }));
+      return;
+    }
+    // Sync the pool that actually lost the device, even if the
+    // owner has already opened another customer.
+    notifyPairing(c);
+    if(detailCustomer !== c) return;
+    renderDetailDevices(c);
     showOk('cd-pair-ok','Unpaired.');
-    notifyPairing(detailCustomer);
   });
 }
 $('btn-pair-probe').addEventListener('click', function(){ pairDevice('probe'); });
@@ -6034,26 +6073,45 @@ function notifyPairing(c){
   // action=pairingSync — see phase3-apps-script.gs). Best effort by design:
   // until that addition is deployed on a business's endpoint this quietly
   // does nothing, and pairing still works inside ChemFlow.
-  if(!business || !business.device_endpoint || !c || !c.slug) return;
-  sb.from('devices').select('device_id, device_type').eq('customer_id', c.id).then(function(r){
+  // Returns a promise for the backend's confirmation (true only when
+  // the endpoint answers with an ok body) so the dose path can tell
+  // a real repair from a sync that never landed; the pairing paths
+  // keep ignoring the result, exactly as before.
+  if(!business || !business.device_endpoint || !c || !c.slug || !c.dashboard_token) return Promise.resolve(false);
+  return sb.from('devices').select('device_id, device_type').eq('customer_id', c.id).then(function(r){
+    // A failed registry read must NOT be sent on as "no devices":
+    // blank probe/dispenser params would erase the backend's row.
+    if(r.error) return false;
     var probe = '', disp = '';
-    (r.data || []).forEach(function(d){ if(d.device_type === 'probe') probe = d.device_id; else disp = d.device_id; });
+    (r.data || []).forEach(function(d){
+      if(d.device_type === 'probe') probe = d.device_id;
+      else if(d.device_type === 'dispenser') disp = d.device_id;
+    });
     // Phase 52: the customer's own dose length rides along when
     // set, so the backend stores it on the pool's row (its Dose
     // Minutes source). Unset = the param is absent entirely and
     // the backend keeps its default — never send a placeholder.
+    // Out-of-range values are dropped the same way: the column's
+    // CHECK keeps the app's own rows inside 5..3600, and a stray
+    // value must never reach the dispenser.
     var doseSecs = null;
     if(c.dose_seconds != null){
       var dsn = Number(c.dose_seconds);
-      if(isFinite(dsn) && dsn > 0) doseSecs = Math.floor(dsn);
+      if(isFinite(dsn) && dsn >= 5 && dsn <= 3600) doseSecs = Math.floor(dsn);
     }
     var url = business.device_endpoint + (business.device_endpoint.indexOf('?') >= 0 ? '&' : '?') +
       'action=pairingSync&slug=' + encodeURIComponent(c.slug) +
-      '&token=' + encodeURIComponent(c.dashboard_token || '') +
+      '&token=' + encodeURIComponent(c.dashboard_token) +
       '&probe=' + encodeURIComponent(probe) + '&dispenser=' + encodeURIComponent(disp) +
       '&name=' + encodeURIComponent(c.name || '') + '&address=' + encodeURIComponent(c.address || '') +
       (doseSecs ? '&doseSecs=' + doseSecs : '');
-    fetch(url, { credentials: 'omit', redirect: 'follow' }).catch(function(){});
+    return fetch(url, { credentials: 'omit', redirect: 'follow' }).then(function(resp){
+      if(!resp || resp.ok === false) return false;
+      if(typeof resp.json === 'function'){
+        return resp.json().then(function(body){ return !!(body && body.ok); }, function(){ return false; });
+      }
+      return true;
+    }).catch(function(){ return false; });
   });
 }
 
@@ -6079,7 +6137,7 @@ function resyncAllPairings(){
   if(!me || me.role !== 'owner' || !business || !business.device_endpoint) return;
   pairingResyncDone = true;
   sb.from('devices').select('customer_id').eq('business_id', me.business_id).not('customer_id', 'is', null).then(function(r){
-    if(r.error) return;
+    if(r.error){ pairingResyncDone = false; return; } // transient failure: a later cache load may retry
     var seen = {};
     (r.data || []).forEach(function(d){
       if(!d.customer_id || seen[d.customer_id]) return;
@@ -6095,6 +6153,19 @@ function resyncAllPairings(){
 // live-data and dose calls return in that case.
 function isInvalidLinkRes(res){
   return !!(res && typeof res.error === 'string' && /invalid/i.test(res.error));
+}
+// Run the pairing write-through and report whether the device
+// backend actually confirmed it. notifyPairing resolves false for
+// every silent-skip case (no endpoint, no slug/token, registry
+// read failure, endpoint error), so callers must not claim a
+// repair from the attempt alone. A non-promise result (older
+// stubs) counts as an attempt, never as a failure.
+function repairPairingSync(c, done){
+  var out;
+  try { out = notifyPairing(c); } catch(e){ done(false); return; }
+  if(out && typeof out.then === 'function'){
+    out.then(function(ok){ done(ok !== false); }, function(){ done(false); });
+  } else done(out !== false);
 }
 
 /* ---------------- Phase 8: in-app live probe view + manual refresh ---------------- */
@@ -6314,7 +6385,21 @@ function startPairAutoCheck(c){
   status.textContent = 'Checking\u2026';
   fetchLive(c, true, function(err, live){
     if(flight !== pairAutoCheckFlight || detailCustomer !== c) return;
-    if(err || !live || live.error || !live.latest){
+    if(live && isInvalidLinkRes(live)){
+      // The backend has no row for this pool: that is a setup-sync
+      // state, not a probe state — never report it as "no reading".
+      status.textContent = 'Paired in ChemFlow, but the device system doesn\u2019t know this pool yet \u2014 the setup sync may still be landing. Reopen the app, or dose once to send it again.';
+      return;
+    }
+    if(live && live.error){
+      status.textContent = 'Paired in ChemFlow, but the device-system check failed. Try Refresh in a minute.';
+      return;
+    }
+    if(!err && live && detailDevices.dispenser && !detailDevices.probe && live.pool && live.pool.dispenser){
+      status.textContent = 'Dispenser confirmed \u2014 the device system knows this pool.';
+      return;
+    }
+    if(err || !live || !live.latest){
       status.textContent = 'No reading yet \u2014 the probe hasn\u2019t reported. Make sure it\u2019s powered on and connected, then tap Refresh.';
       return;
     }
@@ -6467,6 +6552,15 @@ function cancelDoseCustomer(c, done){
     if(!r.ok) throw new Error('HTTP ' + r.status);
     return r.json();
   }).then(function(res){
+    if(isInvalidLinkRes(res)){
+      // The backend has no row for this pool, so nothing it knows
+      // about is running: repair the setup sync and report that,
+      // not a generic dosing failure.
+      repairPairingSync(c, function(ok){
+        done({ cancelled: false, reason: ok ? 'invalid_link' : 'sync_failed' });
+      });
+      return;
+    }
     var ran = (res && res.ranSeconds != null) ? parseInt(res.ranSeconds, 10) : NaN;
     if(res && res.cancelled) done({ cancelled: true, ranSeconds: (isNaN(ran) || ran < 0) ? null : ran });
     else done({ cancelled: false, reason: (res && res.reason) || 'error' });
@@ -6481,6 +6575,7 @@ function doseReasonText(reason){
     case 'locked': return 'A dose was just started for this pool — wait a few minutes.';
     case 'not_running': return 'No dose is running for this pool right now.';
     case 'invalid_link': return 'Setup repaired — dose again.';
+    case 'sync_failed': return 'Setup sync failed — check your connection, then dose again.';
     case 'timeout': return 'Dosing timed out — it may or may not have started. Check this pool before re-dosing.';
     default: return 'Dosing didn\u2019t start — try again.';
   }
@@ -6495,8 +6590,15 @@ function doseCustomer(c, done){
     // Phase 55: the backend has never heard of this pool (its
     // pairing sync was skipped) — repair the setup on the spot by
     // re-sending the pairing sync, and say so, instead of leaving
-    // the generic failure. The next dose should go through.
-    if(isInvalidLinkRes(res)){ notifyPairing(c); done({ dosed: false, reason: 'invalid_link' }); return; }
+    // the generic failure. The next dose should go through. The
+    // repair is only claimed when the backend confirms it; a
+    // failed sync reports 'sync_failed' instead.
+    if(isInvalidLinkRes(res)){
+      repairPairingSync(c, function(ok){
+        done({ dosed: false, reason: ok ? 'invalid_link' : 'sync_failed' });
+      });
+      return;
+    }
     // Phase 34: doseSeconds rides along on a successful start so
     // the detail button can count the dose down. The bulk-dose
     // panel reads only dosed/reason, so it is unaffected.
@@ -6584,6 +6686,25 @@ function doseCancelTapped(){
       stopDoseCountdown();
       btn.textContent = doseIdleLabel();
       $('cd-live-status').textContent = doseReasonText('not_running');
+      return;
+    }
+    if(res.reason === 'invalid_link' || res.reason === 'sync_failed'){
+      // The backend has no row for this pool, so no dose it knows
+      // about can be running: reset the local countdown instead of
+      // leaving a phantom run on screen.
+      btn.disabled = false;
+      stopDoseCountdown();
+      btn.textContent = doseIdleLabel();
+      $('cd-live-status').textContent = doseReasonText(res.reason);
+      return;
+    }
+    if(res.reason === 'timeout'){
+      // A stop that timed out is not a start that timed out: the
+      // dose may still be running, so the countdown keeps going
+      // and the button becomes the stop control again — with
+      // wording about stopping, not starting.
+      btn.disabled = false;
+      $('cd-live-status').textContent = 'Stopping timed out \u2014 the dose may still be running. Check the pool before doing anything else.';
       return;
     }
     // Any other failure: the dose may still be running, so the
@@ -8118,7 +8239,19 @@ function renderDevices(){
       }).join('');
       Array.prototype.forEach.call(document.querySelectorAll('[data-devunpair]'), function(btn){
         btn.addEventListener('click', function(){
-          sb.from('devices').update({ customer_id: null }).eq('id', btn.getAttribute('data-devunpair')).then(function(){ renderDevices(); });
+          var dev = list.filter(function(x){ return x.id === btn.getAttribute('data-devunpair'); })[0];
+          sb.from('devices').update({ customer_id: null }).eq('id', btn.getAttribute('data-devunpair')).then(function(r){
+            if(r.error){ showErr('dev-err', pairVerdictText({ kind: 'unpair-failed' })); renderDevices(); return; }
+            // The customer-page unpair syncs the backend; this
+            // Settings path used to skip that entirely, leaving the
+            // backend dosing a device the app called unpaired
+            // whenever the database webhook had not landed.
+            if(dev && dev.customer_id){
+              var owner = customersCache.filter(function(x){ return x.id === dev.customer_id; })[0];
+              if(owner) notifyPairing(owner);
+            }
+            renderDevices();
+          });
         });
       });
     });
