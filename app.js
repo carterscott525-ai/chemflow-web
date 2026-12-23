@@ -1479,13 +1479,47 @@ function doCheckin(customer){
     }).catch(queued);
   });
 }
+// Phase 54.2: call an Edge Function with a plain fetch instead of
+// the supabase-js client. That client always adds an X-Client-Info
+// header, and the functions gateway's CORS preflight allows only
+// authorization, apikey and content-type — so from a browser the
+// preflight passed but the real POST was killed, and every call
+// below silently failed (direct, non-browser calls worked).
+// fnInvoke sends ONLY the three allowed headers. It returns a
+// promise that ALWAYS resolves — { data, error }, shaped like the
+// old client's response — so the fire-and-forget call sites keep
+// their existing promise handling and every failure is swallowed.
+function fnInvoke(fnName, body){
+  function fail(err){ return { data: null, error: err || new Error('fnInvoke: ' + fnName + ' failed') }; }
+  var sessionP = null;
+  try { sessionP = sb.auth.getSession(); } catch(e){ sessionP = null; }
+  return Promise.resolve(sessionP).then(function(res){
+    return (res && res.data && res.data.session && res.data.session.access_token) || window.CF_CONFIG.anonKey;
+  }, function(){
+    return window.CF_CONFIG.anonKey;
+  }).then(function(token){
+    return fetch(window.CF_CONFIG.url + '/functions/v1/' + fnName, {
+      method: 'POST',
+      headers: {
+        'apikey': window.CF_CONFIG.anonKey,
+        'Authorization': 'Bearer ' + token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(body || {})
+    }).then(function(r){
+      if(!r.ok) return fail(new Error('fnInvoke: ' + fnName + ' HTTP ' + r.status));
+      return r.json().then(function(data){ return { data: data, error: null }; },
+                           function(){ return { data: null, error: null }; });
+    }, function(err){ return fail(err); });
+  }).catch(function(err){ return fail(err); });
+}
 // Fire-and-forget: ask the backend to email the customer about a
 // visit event (visit-email Edge Function, Phase 4/4b): 'checkin' =
 // technician has arrived, 'checkout' = service finished. Never blocks
 // or changes check-in/check-out — every failure is swallowed.
 function notifyVisitEmail(visitId, event){
   try {
-    var p = sb.functions.invoke('visit-email', { body: { visit_id: visitId, event: event || 'checkout' } });
+    var p = fnInvoke('visit-email', { visit_id: visitId, event: event || 'checkout' });
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
 }
@@ -1498,7 +1532,7 @@ function notifyVisitEmail(visitId, event){
 // rest of the day; offline taps are queued and flushed on reconnect.
 function notifyEnroute(customerId){
   try {
-    var p = sb.functions.invoke('visit-email', { body: { customer_id: customerId, tech_id: me.id, event: 'enroute' } });
+    var p = fnInvoke('visit-email', { customer_id: customerId, tech_id: me.id, event: 'enroute' });
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
 }
@@ -1511,13 +1545,13 @@ function notifyEnroute(customerId){
 // nothing, and email/dashboard notifications carry on unchanged.
 function notifyVisitSms(visitId, event){
   try {
-    var p = sb.functions.invoke('send-sms', { body: { visit_id: visitId, event: event || 'checkout' } });
+    var p = fnInvoke('send-sms', { visit_id: visitId, event: event || 'checkout' });
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
 }
 function notifyEnrouteSms(customerId){
   try {
-    var p = sb.functions.invoke('send-sms', { body: { customer_id: customerId, tech_id: me.id, event: 'enroute' } });
+    var p = fnInvoke('send-sms', { customer_id: customerId, tech_id: me.id, event: 'enroute' });
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
 }
@@ -3514,7 +3548,7 @@ $('btn-invite').addEventListener('click', function(){
 // invite still works in-app exactly as before.
 function notifyInviteEmail(inviteId){
   try {
-    var p = sb.functions.invoke('invite-email', { body: { invite_id: inviteId } });
+    var p = fnInvoke('invite-email', { invite_id: inviteId });
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
 }
@@ -8757,7 +8791,7 @@ function renderTextingSettings(){
 // the fresh row (number included).
 function refreshTextingStatus(){
   try {
-    var p = sb.functions.invoke('register-texting', { body: { action: 'refresh_status', business_id: me.business_id } });
+    var p = fnInvoke('register-texting', { action: 'refresh_status', business_id: me.business_id });
     if(p && p.then) p.then(function(res){
       var data = (res && res.data) || {};
       if(data.status && textingProfile && data.status !== textingProfile.status) renderTextingSettings();
@@ -8794,7 +8828,7 @@ if($('btn-texting-save')) $('btn-texting-save').addEventListener('click', functi
     textingProfile = Object.assign({}, textingProfile || {}, row);
     drawTextingSettings();
     showOk('txt-ok', 'Saved — submitting your registration…');
-    var p = sb.functions.invoke('register-texting', { body: { action: 'register', business_id: me.business_id } });
+    var p = fnInvoke('register-texting', { action: 'register', business_id: me.business_id });
     if(p && p.then) p.then(function(res){
       var data = (res && res.data) || {};
       if(data.ok){
@@ -8893,7 +8927,7 @@ function loadCoverage(){
 }
 function notifyCoverageEmail(requestId, event){
   try {
-    var p = sb.functions.invoke('coverage-email', { body: { request_id: requestId, event: event } });
+    var p = fnInvoke('coverage-email', { request_id: requestId, event: event });
     if(p && p.catch) p.catch(function(){});
   } catch(e){ /* ignore */ }
 }
@@ -8909,7 +8943,7 @@ function notifyCoverageEmail(requestId, event){
 function notifyCoverageSms(requestId, cands){
   (cands || []).forEach(function(c){
     try {
-      var p = sb.functions.invoke('send-sms', { body: { request_id: requestId, tech_id: c.tech_id, event: 'coverage_alert' } });
+      var p = fnInvoke('send-sms', { request_id: requestId, tech_id: c.tech_id, event: 'coverage_alert' });
       if(p && p.catch) p.catch(function(){});
     } catch(e){ /* ignore */ }
   });
@@ -8925,9 +8959,9 @@ function notifyCoverageSms(requestId, cands){
 // 'coverage' — the Phase 49 tpl_coverage wording).
 function notifyCoverageCustomer(requestId){
   try {
-    var p1 = sb.functions.invoke('visit-email', { body: { request_id: requestId, event: 'coverage' } });
+    var p1 = fnInvoke('visit-email', { request_id: requestId, event: 'coverage' });
     if(p1 && p1.catch) p1.catch(function(){});
-    var p2 = sb.functions.invoke('send-sms', { body: { request_id: requestId, event: 'coverage' } });
+    var p2 = fnInvoke('send-sms', { request_id: requestId, event: 'coverage' });
     if(p2 && p2.catch) p2.catch(function(){});
   } catch(e){ /* ignore */ }
 }
